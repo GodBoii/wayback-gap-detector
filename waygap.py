@@ -507,25 +507,26 @@ def _check_refresh_path(path: str) -> bool:
     """Return whether to remove the specified path, raising if replacement is unsafe."""
     try:
         info = _lstat_if_present(path)
-        if info is None:
-            return False
-        if stat.S_ISLNK(info.st_mode):
+        if info is not None and stat.S_ISLNK(info.st_mode):
             try:
                 info = os.stat(path)
             except FileNotFoundError as error:
                 raise _unrecognized_cache(path, "broken symbolic link") from error
-        if not stat.S_ISREG(info.st_mode):
+        if info is not None and not stat.S_ISREG(info.st_mode):
             raise _unrecognized_cache(path, "not a regular file")
-        if info.st_size == 0:
-            return True
 
-        target = Path(path).resolve(strict=True)
+        target = Path(path).resolve(strict=info is not None)
         replacement = os.path.abspath(path) if sys.platform == "win32" else path
         for base in {str(target), replacement}:
             for suffix in ("-wal", "-journal"):
                 sidecar = f"{base}{suffix}"
                 if _lstat_if_present(sidecar) is not None:
                     raise _unrecognized_cache(path, f"{sidecar} exists")
+
+        if info is None:
+            return False
+        if info.st_size == 0:
+            return True
 
         # immutable avoids creating WAL sidecars during a read-only inspection.
         uri = f"{target.as_uri()}?mode=ro&immutable=1"
@@ -647,10 +648,7 @@ def set_completed(conn: sqlite3.Connection, done: bool = True) -> None:
 
 
 def get_done_pages(conn: sqlite3.Connection) -> set[int]:
-    try:
-        return {r[0] for r in conn.execute("SELECT page FROM pages_done;")}
-    except sqlite3.Error:
-        return set()
+    return {r[0] for r in conn.execute("SELECT page FROM pages_done;")}
 
 
 def mark_page_done(conn: sqlite3.Connection, page: int) -> None:
@@ -1708,7 +1706,13 @@ def ensure_archived_db(
         # numbers are trusted only before the first missing page, and the
         # fetch restarts one page earlier: while rows are only added, a row's
         # page number drops by at most one (removed rows can still leave a gap).
-        done = get_done_pages(conn)
+        try:
+            done = get_done_pages(conn)
+        except sqlite3.Error as error:
+            # Missing columns report SQLITE_ERROR. Don't probe a locked database.
+            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR:
+                _check_cache_columns(conn, cache_file, error)
+            done = set()
         first_missing = 0
         while first_missing in done:
             first_missing += 1

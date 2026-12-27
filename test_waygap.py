@@ -7465,14 +7465,20 @@ def test_refresh_supported_paths(refresh_cli, kind):
 
 @pytest.mark.parametrize("suffix", ["-wal", "-journal"])
 @pytest.mark.parametrize("content", [b"", b"pending"])
-def test_refresh_preserves_sidecars(completed_cache, refresh_cli, suffix, content):
-    before = completed_cache.read_bytes()
-    sidecar = Path(f"{completed_cache}{suffix}")
+@pytest.mark.parametrize("kind", ["current", "empty", "absent"])
+def test_refresh_preserves_sidecars(refresh_cli, suffix, content, kind):
+    cache = Path("cache.db")
+    if kind == "current":
+        open_db(str(cache)).close()
+    elif kind == "empty":
+        cache.touch()
+    before = cache.read_bytes() if cache.exists() else None
+    sidecar = Path(f"{cache}{suffix}")
     sidecar.write_bytes(content)
     with patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
-        refresh_cli(completed_cache, reject=suffix)
+        refresh_cli(cache, reject=suffix)
     connect.assert_not_called()
-    assert completed_cache.read_bytes() == before
+    assert (cache.read_bytes() if cache.exists() else None) == before
     assert sidecar.read_bytes() == content
 
 
@@ -7538,14 +7544,20 @@ def test_refresh_symlink_paths(refresh_cli, kind):
 
 
 @pytest.mark.parametrize("location", ["target", "link"])
-def test_refresh_checks_both_symlink_sidecars(completed_cache, refresh_cli, location):
-    link = _cache_link(completed_cache)
-    sidecar = Path(f"{link if location == 'link' else completed_cache}-wal")
-    before = completed_cache.read_bytes()
+@pytest.mark.parametrize("kind", ["current", "empty"])
+def test_refresh_checks_both_symlink_sidecars(refresh_cli, location, kind):
+    target = Path("target.db")
+    if kind == "current":
+        open_db(str(target)).close()
+    else:
+        target.touch()
+    link = _cache_link(target)
+    sidecar = Path(f"{link if location == 'link' else target}-wal")
+    before = target.read_bytes()
     sidecar.write_bytes(b"pending")
     refresh_cli(link, reject="-wal")
     assert link.is_symlink()
-    assert completed_cache.read_bytes() == before
+    assert target.read_bytes() == before
     assert sidecar.read_bytes() == b"pending"
 
 
@@ -7585,6 +7597,37 @@ def test_reuse_does_not_require_page_column(tmp_path, monkeypatch, completed_cac
     get = MagicMock()
     assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 0
     get.assert_not_called()
+
+
+def test_pagination_missing_page_column_does_not_suggest_refresh(
+    tmp_path, monkeypatch, caplog, completed_cache
+):
+    with contextlib.closing(sqlite3.connect(completed_cache)) as conn:
+        waygap.set_completed(conn, False)
+        conn.execute("ALTER TABLE pages_done RENAME COLUMN page TO id")
+    get = MagicMock(return_value=_json_response(1))
+    assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 1
+    assert str(completed_cache) in caplog.text
+    assert "pages_done" in caplog.text
+    assert "different --cache" in caplog.text
+    assert "--refresh" not in caplog.text
+
+
+def test_pagination_locked_cache_does_not_suggest_another_path(
+    tmp_path, monkeypatch, caplog, completed_cache
+):
+    with contextlib.closing(sqlite3.connect(completed_cache)) as writer:
+
+        def get(*args, **kwargs):
+            writer.execute("BEGIN EXCLUSIVE")
+            return _json_response(1)
+
+        waygap.set_completed(writer, False)
+        conn = sqlite3.connect(completed_cache, timeout=0)
+        with patch("waygap.open_db", return_value=conn):
+            assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 1
+    assert "database is locked" in caplog.text
+    assert "different --cache" not in caplog.text
 
 
 @pytest.mark.parametrize("suffix", ["", "-wal"])
