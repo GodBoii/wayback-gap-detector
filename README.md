@@ -98,6 +98,8 @@ Use the same cache to check another list against the archived URLs you already
 fetched for the same target URL and matching settings. Use `--refresh` to
 include URLs archived since the last fetch.
 
+If writing a completed result is interrupted, recover that output from the reported temporary file.
+
 For unexpected errors, add `-v` to include a traceback for troubleshooting.
 
 ### Choose how to fetch

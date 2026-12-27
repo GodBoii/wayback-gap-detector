@@ -125,6 +125,8 @@ so that an interruption during matching leaves existing results intact.
 Before truncating any output, it checks each destination filesystem for enough
 free space, rounding each staged result to a whole allocation unit separately.
 This estimate does not reserve space against concurrent writes.
+The staged result for each destination stays available until the in-place copy
+has been flushed, so the completed result can be recovered after an interruption.
 
 ### Rate limiting and retries
 

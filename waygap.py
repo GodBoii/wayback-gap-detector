@@ -202,6 +202,10 @@ class ResumeKeyInterrupted(KeyboardInterrupt):
         self.saving_key = saving_key
 
 
+class _OutputInterrupted(KeyboardInterrupt):
+    """Publication stopped with the complete output available for recovery."""
+
+
 class InputFileError(WaybackGapDetectorError):
     """Input file related errors (not found, encoding issues, etc.)"""
 
@@ -1890,7 +1894,7 @@ def scan_input_against_db(
 
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.execute("PRAGMA query_only=ON;")
-    recovery_message: str | None = None
+    recovery_error: OutputFileError | _OutputInterrupted | None = None
     try:
         if target_url is not None:
             # Pin the validated snapshot across all lookup batches.
@@ -2010,19 +2014,28 @@ def scan_input_against_db(
                     ) from OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), dest.name)
             for temp, dest in staged:
                 try:
+                    retained.add(temp.name)
                     dest.truncate(0)
                     shutil.copyfileobj(temp, dest)
                     dest.flush()
+                except KeyboardInterrupt as error:
+                    recovery_error = _OutputInterrupted(
+                        f"Interrupted while writing {dest.name}. Complete results saved at {temp.name}"
+                    )
+                    raise recovery_error from error
                 except OSError as error:
-                    retained.add(temp.name)
-                    recovery_message = f"Cannot write {dest.name}: {error}. Complete results saved at {temp.name}"
-                    raise OutputFileError(recovery_message) from error
+                    recovery_error = OutputFileError(
+                        f"Cannot write {dest.name}: {error}. Complete results saved at {temp.name}"
+                    )
+                    raise recovery_error from error
+                else:
+                    retained.remove(temp.name)
 
         return total_count, not_count, arch_count
     except OSError as error:
         # Closing a buffered output can retry a failed flush during ExitStack cleanup.
-        if recovery_message is not None:
-            raise OutputFileError(recovery_message) from error
+        if recovery_error is not None:
+            raise recovery_error from error
         raise
     finally:
         conn.close()
@@ -2327,6 +2340,9 @@ examples:
             )
             logger.error(f"Otherwise, {next_step} to resume.")
         return 1
+    except _OutputInterrupted as error:
+        logger.error("%s", error)
+        return 130
     except KeyboardInterrupt as error:
         if temp_db is not None:
             logger.error(

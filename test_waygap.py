@@ -2876,6 +2876,65 @@ def test_scan_streams_to_fifo_during_matching(tmp_path):
         assert reader.read() == b"https://example.com/b\n"
 
 
+@pytest.mark.parametrize(
+    ("destination", "stage"),
+    [
+        ("not_archived.txt", "before_copy"),
+        ("not_archived.txt", "partial_copy"),
+        ("archived.txt", "partial_copy"),
+        ("not_archived.txt", "flush_and_close"),
+    ],
+)
+def test_cli_interrupt_during_publish_keeps_complete_result(
+    tmp_path, monkeypatch, caplog, completed_cache, destination, stage
+):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    missing = tmp_path / "not_archived.txt"
+    archived = tmp_path / "archived.txt"
+    for path in (missing, archived):
+        path.write_bytes(b"previous output\n")
+    target = tmp_path / destination
+    original_copy = shutil.copyfileobj
+
+    def interrupt(src, dest):
+        if Path(dest.name) != target:
+            return original_copy(src, dest)
+        if stage == "flush_and_close":
+            original_copy(src, dest)
+            dest.flush = MagicMock(
+                side_effect=[KeyboardInterrupt, OSError("close failed")]
+            )
+            return
+        if stage == "partial_copy":
+            dest.write(src.readline())
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(shutil, "copyfileobj", interrupt)
+    get = MagicMock()
+    assert (
+        _run_resumekey_cli(
+            tmp_path,
+            monkeypatch,
+            get,
+            "--output-archived",
+            str(archived),
+            cache=completed_cache,
+            urls=(_P[0], _P[0], _P[1], _P[2]),
+        )
+        == 130
+    )
+    get.assert_not_called()
+    [saved] = tmp_path.glob("waygap-results-*")
+    assert str(target) in caplog.text
+    assert str(saved) in caplog.text
+    expected = _P[1:3] if target == missing else [_P[0], _P[0]]
+    assert saved.read_text(encoding="utf-8").splitlines() == expected
+    if target == missing:
+        assert archived.read_bytes() == b"previous output\n"
+    else:
+        assert missing.read_text(encoding="utf-8").splitlines() == _P[1:3]
+
+
 @pytest.mark.parametrize("failure", ["copy", "flush_and_close"])
 def test_failed_copy_keeps_complete_result(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
