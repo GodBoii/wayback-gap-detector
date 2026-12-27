@@ -6684,6 +6684,19 @@ def test_mixed_case_json_content_type_needs_no_retry():
     sleep.assert_not_called()
 
 
+def test_whitespace_only_json_body_is_treated_as_empty():
+    text = " \t\n"
+    response = MagicMock()
+    response.headers = {"Content-Type": "application/json"}
+    response.content = text.encode("utf-8")
+    response.text = text
+    response.json.side_effect = requests.exceptions.JSONDecodeError(
+        "Expecting value", text, len(text)
+    )
+
+    assert waygap._json_body_problem(response) == "Non-JSON or empty response"
+
+
 def _empty_200_response():
     """A 200 JSON response with an empty body."""
     m = MagicMock()

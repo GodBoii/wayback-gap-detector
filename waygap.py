@@ -851,13 +851,14 @@ def _json_body_problem(response: requests.Response) -> str | None:
     """Describe why `response` has no usable JSON body, or return None."""
     if (
         len(response.content) == 0
-        or not response.text.strip()
         or "application/json" not in response.headers.get("Content-Type", "").lower()
     ):
         return "Non-JSON or empty response"
     try:
         response.json()
     except ValueError:
+        if not response.text.strip():
+            return "Non-JSON or empty response"
         return "Invalid JSON response"
     return None
 
