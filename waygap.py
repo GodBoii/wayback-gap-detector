@@ -867,13 +867,16 @@ def _parse_num_pages(response: requests.Response) -> int | None:
 
     The server returns a bare number (plain text or JSON int).
     """
-    try:
-        count = int(response.text.strip())
-    except ValueError:
+    raw = response.text.strip()
+    if raw.isascii() and raw.isdecimal():
         try:
-            count = response.json()
+            return int(raw)
         except ValueError:
             return None
+    try:
+        count = response.json()
+    except ValueError:
+        return None
     return count if type(count) is int and count >= 0 else None
 
 
