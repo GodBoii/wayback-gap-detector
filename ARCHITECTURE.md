@@ -56,7 +56,7 @@ flowchart TD
 
 | Table | Definition | Purpose |
 |---|---|---|
-| `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Replacement requires explicit `--refresh` when identity parameters or the schema differ. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the request a stopped resumeKey fetch resumes from when it is run again; it counts as verified only with `mode` = `resumekey` and the current fetch version (`resumekey_v`). |
+| `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Replacement and reuse have separate checks so `--refresh` can rebuild a recognized cache even when its settings or schema prevent reuse. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the request a stopped resumeKey fetch resumes from when it is run again; it counts as verified only with `mode` = `resumekey` and the current fetch version (`resumekey_v`). |
 | `archived` | `(key TEXT PRIMARY KEY) WITHOUT ROWID` | Set of surt keys only (`original` is not stored) |
 | `pages_done` | `(page INTEGER PRIMARY KEY)` | Fetched page numbers, used to resume an interrupted fetch |
 

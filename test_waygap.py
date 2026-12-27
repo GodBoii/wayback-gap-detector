@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -5676,7 +5677,8 @@ def test_corrupt_cache_raises_contextual_cache_error(tmp_path):
     with pytest.raises(CacheError) as caught:
         open_db(str(cache))
     assert str(cache) in str(caught.value)
-    assert "--refresh" in str(caught.value)
+    assert "different --cache" in str(caught.value)
+    assert "--refresh" not in str(caught.value)
     assert isinstance(caught.value.__cause__, sqlite3.Error)
     assert cache.read_bytes() == original
 
@@ -5732,16 +5734,34 @@ def test_unexpected_error_traceback_requires_verbose(tmp_path, caplog, verbose):
     assert ("Traceback (most recent call last)" in caplog.text) is verbose
 
 
-def test_cli_corrupt_cache_fails_before_network_and_preserves_file(tmp_path, caplog):
+def _write_unreadable_cache(cache, kind):
+    if kind == "text":
+        cache.write_bytes(b"not a database" * 32)
+    else:
+        open_db(str(cache)).close()
+        cache.write_bytes(cache.read_bytes()[:100])
+
+
+@pytest.mark.parametrize("kind", ["text", "truncated"])
+def test_cli_corrupt_cache_fails_before_network_and_preserves_file(
+    tmp_path, caplog, kind
+):
     cache = tmp_path / "cache.db"
-    original = b"not a database" * 32
-    cache.write_bytes(original)
+    _write_unreadable_cache(cache, kind)
+    original = cache.read_bytes()
     input_file = tmp_path / "urls.txt"
     input_file.write_text("https://example.com/\n", encoding="utf-8")
     with (
         patch(
             "sys.argv",
-            ["waygap.py", TARGET, "--input", str(input_file), "--cache", str(cache)],
+            [
+                "waygap.py",
+                "https://example.com/*",
+                "--input",
+                str(input_file),
+                "--cache",
+                str(cache),
+            ],
         ),
         patch("requests.Session") as session,
         caplog.at_level("ERROR", logger="waygap"),
@@ -5749,7 +5769,8 @@ def test_cli_corrupt_cache_fails_before_network_and_preserves_file(tmp_path, cap
         assert main() == 1
     session.assert_not_called()
     assert str(cache) in caplog.text
-    assert "--refresh" in caplog.text
+    assert "different --cache" in caplog.text
+    assert "--refresh" not in caplog.text
     assert "Unexpected error" not in caplog.text
     assert "Traceback" not in caplog.text
     assert cache.read_bytes() == original
@@ -5760,6 +5781,20 @@ def test_cache_connection_failure_is_contextual(tmp_path):
         open_db(str(tmp_path))
     assert str(tmp_path) in str(caught.value)
     assert isinstance(caught.value.__cause__, sqlite3.Error)
+
+
+def test_existing_cache_connection_failure_preserves_file(completed_cache):
+    before = completed_cache.read_bytes()
+    failure = sqlite3.OperationalError("cannot open database")
+    with (
+        patch("sqlite3.connect", side_effect=failure),
+        pytest.raises(CacheError) as caught,
+    ):
+        open_db(str(completed_cache))
+    assert caught.value.__cause__ is failure
+    assert "different --cache" in str(caught.value)
+    assert "--refresh" not in str(caught.value)
+    assert completed_cache.read_bytes() == before
 
 
 @pytest.mark.parametrize("stage", ["request", "normalize", "insert"])
@@ -7328,6 +7363,294 @@ def test_cli_reuse_intact_cache(tmp_path, monkeypatch, completed_cache):
     assert _run_resumekey_cli(tmp_path, monkeypatch, get, cache=completed_cache) == 0
     get.assert_not_called()
     assert (tmp_path / "not_archived.txt").read_bytes() == b""
+
+
+@pytest.fixture
+def refresh_cli(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    Path("urls.txt").write_text("https://example.com/\n", encoding="utf-8")
+    get = MagicMock(side_effect=_resumekey_route({None: [["original"], [_P[1]]]}))
+    monkeypatch.setattr("requests.Session", MagicMock(return_value=MagicMock(get=get)))
+
+    def run(cache, *options, reject=None):
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "waygap",
+                "https://example.com/*",
+                "--input",
+                "urls.txt",
+                "--cache",
+                str(cache),
+                "--refresh",
+                *options,
+            ],
+        )
+        with caplog.at_level(logging.INFO, logger="waygap"):
+            status = main()
+        if reject is None:
+            assert status == 0
+            get.assert_called()
+            if "--no-cache" not in options:
+                assert _cache_state(cache)[0] == {normalize_key(_P[1])}
+        else:
+            assert status == 1
+            get.assert_not_called()
+            assert "Removing existing cache" not in caplog.text
+            assert str(cache) in caplog.text
+            assert reject in caplog.text
+            assert "different --cache" in caplog.text
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["text", "delete", "wal", "meta", "archived", "pages_done", "truncated", "columns"],
+)
+def test_refresh_rejects_unrecognized_file(tmp_path, refresh_cli, kind):
+    cache = Path("other.txt")
+    reason = "missing required tables"
+    if kind in {"text", "truncated"}:
+        _write_unreadable_cache(cache, kind)
+        reason = "cannot read"
+    elif kind in {"delete", "wal"}:
+        with contextlib.closing(sqlite3.connect(cache)) as conn:
+            assert conn.execute(f"PRAGMA journal_mode={kind}").fetchone() == (kind,)
+            conn.execute("CREATE TABLE items(id)")
+    elif kind == "columns":
+        with contextlib.closing(sqlite3.connect(cache)) as conn:
+            for table in ("meta", "archived", "pages_done"):
+                conn.execute(f"CREATE TABLE {table}(id)")
+        reason = "missing required columns"
+    else:
+        with contextlib.closing(open_db(str(cache))) as conn:
+            conn.execute(f"DROP TABLE {kind}")
+
+    options = []
+    if kind != "text":
+        Path("not_archived.txt").write_bytes(b"previous result\n")
+        options = ["--output-archived", "archived.txt"]
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    refresh_cli(cache, *options, reject=reason)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "kind", ["absent", "empty", "current", "settings", "legacy", "no-cache"]
+)
+def test_refresh_supported_paths(refresh_cli, kind):
+    cache = Path("cache.db")
+    if kind == "empty":
+        cache.touch()
+    elif kind == "no-cache":
+        cache.write_bytes(b"keep me\n")
+        refresh_cli(cache, "--no-cache")
+        assert cache.read_bytes() == b"keep me\n"
+        return
+    elif kind != "absent":
+        with contextlib.closing(open_db(str(cache))) as conn:
+            target = (
+                "https://other.example/*"
+                if kind == "settings"
+                else "https://example.com/*"
+            )
+            write_meta(conn, expected_meta(target, {}, None))
+            insert_urls(conn, [normalize_key(_P[0])])
+            waygap.set_completed(conn)
+            if kind == "legacy":
+                conn.execute("ALTER TABLE archived RENAME COLUMN key TO url")
+    refresh_cli(cache)
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-journal"])
+@pytest.mark.parametrize("content", [b"", b"pending"])
+def test_refresh_preserves_sidecars(completed_cache, refresh_cli, suffix, content):
+    before = completed_cache.read_bytes()
+    sidecar = Path(f"{completed_cache}{suffix}")
+    sidecar.write_bytes(content)
+    with patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
+        refresh_cli(completed_cache, reject=suffix)
+    connect.assert_not_called()
+    assert completed_cache.read_bytes() == before
+    assert sidecar.read_bytes() == content
+
+
+def test_refresh_rejects_fifo(refresh_cli):
+    cache = Path("cache.pipe")
+    cache.touch()
+    Path("not_archived.txt").touch()
+    fifo = os.stat_result((stat.S_IFIFO, *cache.stat()[1:]))
+
+    def mock_fifo(original):
+        def check(path, *args, **kwargs):
+            if path == str(cache) or path == cache:
+                return fifo
+            return original(path, *args, **kwargs)
+
+        return check
+
+    with (
+        patch("os.stat", mock_fifo(os.stat)),
+        patch("os.lstat", mock_fifo(os.lstat)),
+        patch("os.remove") as remove,
+        patch(
+            "sqlite3.connect", side_effect=sqlite3.OperationalError("opened FIFO")
+        ) as connect,
+    ):
+        refresh_cli(cache, reject="regular file")
+    remove.assert_not_called()
+    connect.assert_not_called()
+    assert cache.exists()
+
+
+def _cache_link(target):
+    link = Path("link.db")
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"cannot create symlinks: {error}")
+    return link
+
+
+@pytest.mark.parametrize("kind", ["current", "empty", "text", "dangling"])
+def test_refresh_symlink_paths(refresh_cli, kind):
+    target = Path("target.db")
+    if kind == "current":
+        open_db(str(target)).close()
+    elif kind == "empty":
+        target.touch()
+    elif kind == "text":
+        target.write_bytes(b"keep me\n")
+    link = _cache_link(target)
+    before = target.read_bytes() if target.exists() else None
+    if kind in {"current", "empty"}:
+        refresh_cli(link)
+        assert not link.is_symlink()
+    else:
+        refresh_cli(
+            link, reject="cannot read" if kind == "text" else "broken symbolic link"
+        )
+        assert link.is_symlink()
+        assert link.readlink() == target
+        assert not Path("not_archived.txt").exists()
+    assert (target.read_bytes() if target.exists() else None) == before
+
+
+@pytest.mark.parametrize("location", ["target", "link"])
+def test_refresh_checks_both_symlink_sidecars(completed_cache, refresh_cli, location):
+    link = _cache_link(completed_cache)
+    sidecar = Path(f"{link if location == 'link' else completed_cache}-wal")
+    before = completed_cache.read_bytes()
+    sidecar.write_bytes(b"pending")
+    refresh_cli(link, reject="-wal")
+    assert link.is_symlink()
+    assert completed_cache.read_bytes() == before
+    assert sidecar.read_bytes() == b"pending"
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "replacement"),
+    [
+        ("meta", "k", "id"),
+        ("meta", "v", "id"),
+        ("pages_done", "page", "id"),
+        ("archived", "key", "id"),
+        ("meta", "k", "\N{KELVIN SIGN}"),
+        ("archived", "key", "\N{KELVIN SIGN}ey"),
+    ],
+)
+def test_refresh_requires_each_column(
+    completed_cache, refresh_cli, table, column, replacement
+):
+    with contextlib.closing(sqlite3.connect(completed_cache)) as conn:
+        conn.execute(f"ALTER TABLE {table} RENAME COLUMN {column} TO {replacement}")
+    before = completed_cache.read_bytes()
+    refresh_cli(completed_cache, reject="missing required columns")
+    assert completed_cache.read_bytes() == before
+
+
+def test_refresh_accepts_extra_columns_and_escaped_path(refresh_cli):
+    cache = Path("cache # %23.db")
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        conn.execute("CREATE TABLE META(K, V, extra)")
+        conn.execute("CREATE TABLE ARCHIVED(KEY, extra)")
+        conn.execute("CREATE TABLE PAGES_DONE(PAGE, extra)")
+    refresh_cli(cache)
+
+
+def test_reuse_does_not_require_page_column(tmp_path, monkeypatch, completed_cache):
+    with contextlib.closing(sqlite3.connect(completed_cache)) as conn:
+        conn.execute("ALTER TABLE pages_done RENAME COLUMN page TO id")
+    get = MagicMock()
+    assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 0
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal"])
+def test_refresh_refuses_unknown_file_state(completed_cache, suffix):
+    before = completed_cache.read_bytes()
+    failure = PermissionError("access denied")
+    lstat = os.lstat
+
+    def deny(path, *args, **kwargs):
+        if str(path) == f"{completed_cache}{suffix}":
+            raise failure
+        return lstat(path, *args, **kwargs)
+
+    with (
+        patch("os.lstat", deny),
+        patch("requests.Session") as session,
+        patch("waygap.get_num_pages", return_value=None),
+        patch("waygap.fetch_resumekey_rows", return_value=iter(())),
+        pytest.raises(CacheError) as caught,
+    ):
+        ensure_archived_db(TARGET, str(completed_cache), refresh=True)
+    session.assert_not_called()
+    assert caught.value.__cause__ is failure
+    assert "different --cache" in str(caught.value)
+    assert completed_cache.read_bytes() == before
+
+
+@pytest.mark.parametrize("table", ["meta", "archived"])
+def test_cli_unrecognized_columns_do_not_suggest_refresh(
+    tmp_path, monkeypatch, caplog, completed_cache, table
+):
+    with contextlib.closing(sqlite3.connect(completed_cache)) as conn:
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"CREATE TABLE {table}(id)")
+    before = completed_cache.read_bytes()
+    get = MagicMock()
+    assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 1
+    get.assert_not_called()
+    assert str(completed_cache) in caplog.text
+    assert "different --cache" in caplog.text
+    assert "--refresh" not in caplog.text
+    assert completed_cache.read_bytes() == before
+
+
+@pytest.mark.parametrize("stage", ["connect", "columns"])
+def test_refresh_read_error_preserves_cache(completed_cache, stage):
+    before = completed_cache.read_bytes()
+    failure = sqlite3.OperationalError("read failed")
+    conn = MagicMock(spec=sqlite3.Connection)
+    conn.execute.side_effect = [[("meta",), ("archived",), ("pages_done",)], failure]
+    with (
+        patch(
+            "sqlite3.connect",
+            return_value=conn,
+            side_effect=failure if stage == "connect" else None,
+        ),
+        patch("requests.Session") as session,
+        pytest.raises(CacheError) as caught,
+    ):
+        ensure_archived_db(TARGET, str(completed_cache), refresh=True)
+    if stage == "columns":
+        conn.close.assert_called_once()
+    session.assert_not_called()
+    assert caught.value.__cause__ is failure
+    assert "different --cache" in str(caught.value)
+    assert completed_cache.read_bytes() == before
 
 
 @pytest.mark.parametrize("interrupt_after", [1, 2])
