@@ -125,8 +125,8 @@ so that an interruption during matching leaves existing results intact.
 Before truncating any output, it checks each destination filesystem for enough
 free space, rounding each staged result to a whole allocation unit separately.
 This estimate does not reserve space against concurrent writes.
-The staged result for each destination stays available until the in-place copy
-has been flushed, so the completed result can be recovered after an interruption.
+If copying a result is interrupted, the CLI keeps the staged file for that
+destination so the user can recover the complete result.
 
 ### Rate limiting and retries
 
