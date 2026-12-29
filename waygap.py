@@ -31,7 +31,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import combinations, product
@@ -1892,22 +1892,24 @@ def scan_input_against_db(
         raise InputFileError(f"Input file not found: {input_file}")
     _check_distinct_files(input_file, output_file, output_archived, db_path)
 
-    conn = sqlite3.connect(db_path, timeout=30.0)
-    conn.execute("PRAGMA query_only=ON;")
     recovery_error: OutputFileError | _OutputInterrupted | None = None
     try:
-        if target_url is not None:
-            # Pin the validated snapshot across all lookup batches.
-            conn.execute("BEGIN")
-            _check_cache_tables(conn, db_path)
-            if not _CacheValidation(conn, target_url, key_opts, None).reusable:
-                raise CacheError(
-                    f"Cache changed before matching: {db_path}. Run again."
-                )
+        with (
+            closing(sqlite3.connect(db_path, timeout=30.0)) as conn,
+            ExitStack() as files,
+        ):
+            conn.execute("PRAGMA query_only=ON;")
+            if target_url is not None:
+                # Pin the validated snapshot across all lookup batches.
+                conn.execute("BEGIN")
+                _check_cache_tables(conn, db_path)
+                if not _CacheValidation(conn, target_url, key_opts, None).reusable:
+                    raise CacheError(
+                        f"Cache changed before matching: {db_path}. Run again."
+                    )
 
-        total_lines = count_input_lines(input_file)
+            total_lines = count_input_lines(input_file)
 
-        with ExitStack() as files:
             destinations: list[TextIO] = []
             direct: list[TextIO] = []
             retained: set[str] = set()
@@ -2032,13 +2034,11 @@ def scan_input_against_db(
                     retained.remove(temp.name)
 
         return total_count, not_count, arch_count
-    except OSError as error:
-        # Closing a buffered output can retry a failed flush during ExitStack cleanup.
-        if recovery_error is not None:
+    except (OSError, KeyboardInterrupt) as error:
+        # A failed flush or a second interrupt during cleanup can mask the recovery path.
+        if recovery_error is not None and error is not recovery_error:
             raise recovery_error from error
         raise
-    finally:
-        conn.close()
 
 
 def _output_path(value: str) -> str:

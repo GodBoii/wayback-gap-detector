@@ -2877,16 +2877,17 @@ def test_scan_streams_to_fifo_during_matching(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("destination", "stage"),
+    ("destination", "stage", "close_error"),
     [
-        ("not_archived.txt", "before_copy"),
-        ("not_archived.txt", "partial_copy"),
-        ("archived.txt", "partial_copy"),
-        ("not_archived.txt", "flush_and_close"),
+        ("not_archived.txt", "before_copy", None),
+        ("not_archived.txt", "partial_copy", None),
+        ("archived.txt", "partial_copy", None),
+        ("not_archived.txt", "flush", OSError),
+        ("not_archived.txt", "flush", KeyboardInterrupt),
     ],
 )
 def test_cli_interrupt_during_publish_keeps_complete_result(
-    tmp_path, monkeypatch, caplog, completed_cache, destination, stage
+    tmp_path, monkeypatch, caplog, completed_cache, destination, stage, close_error
 ):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     missing = tmp_path / "not_archived.txt"
@@ -2895,15 +2896,14 @@ def test_cli_interrupt_during_publish_keeps_complete_result(
         path.write_bytes(b"previous output\n")
     target = tmp_path / destination
     original_copy = shutil.copyfileobj
+    flush = MagicMock(side_effect=[KeyboardInterrupt, close_error])
 
     def interrupt(src, dest):
         if Path(dest.name) != target:
             return original_copy(src, dest)
-        if stage == "flush_and_close":
+        if stage == "flush":
             original_copy(src, dest)
-            dest.flush = MagicMock(
-                side_effect=[KeyboardInterrupt, OSError("close failed")]
-            )
+            dest.flush = flush
             return
         if stage == "partial_copy":
             dest.write(src.readline())
@@ -2924,6 +2924,8 @@ def test_cli_interrupt_during_publish_keeps_complete_result(
         == 130
     )
     get.assert_not_called()
+    if stage == "flush":
+        assert flush.call_count == 2
     [saved] = tmp_path.glob("waygap-results-*")
     assert str(target) in caplog.text
     assert str(saved) in caplog.text
@@ -2933,6 +2935,36 @@ def test_cli_interrupt_during_publish_keeps_complete_result(
         assert archived.read_bytes() == b"previous output\n"
     else:
         assert missing.read_text(encoding="utf-8").splitlines() == _P[1:3]
+
+
+def test_cli_interrupt_during_db_close_preserves_recovery_path(
+    tmp_path, monkeypatch, caplog, completed_cache
+):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    copy = MagicMock(side_effect=KeyboardInterrupt)
+    interrupt_close = MagicMock(side_effect=KeyboardInterrupt)
+
+    class InterruptedConnection(sqlite3.Connection):
+        def close(self):
+            super().close()
+            if copy.called:
+                interrupt_close()
+
+    monkeypatch.setattr(sqlite3, "connect", InterruptedConnection)
+    monkeypatch.setattr(shutil, "copyfileobj", copy)
+    get = MagicMock()
+    assert (
+        _run_resumekey_cli(
+            tmp_path, monkeypatch, get, cache=completed_cache, urls=_P[1:3]
+        )
+        == 130
+    )
+    get.assert_not_called()
+    interrupt_close.assert_called_once()
+    [saved] = tmp_path.glob("waygap-results-*")
+    assert str(tmp_path / "not_archived.txt") in caplog.text
+    assert str(saved) in caplog.text
+    assert saved.read_text(encoding="utf-8").splitlines() == _P[1:3]
 
 
 @pytest.mark.parametrize("failure", ["copy", "flush_and_close"])
