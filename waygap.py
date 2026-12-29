@@ -31,7 +31,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import combinations, product
@@ -200,6 +200,10 @@ class ResumeKeyInterrupted(KeyboardInterrupt):
         super().__init__()
         self.resume_key = resume_key
         self.saving_key = saving_key
+
+
+class _OutputInterrupted(KeyboardInterrupt):
+    """Publication stopped with the complete output available for recovery."""
 
 
 class InputFileError(WaybackGapDetectorError):
@@ -1888,22 +1892,24 @@ def scan_input_against_db(
         raise InputFileError(f"Input file not found: {input_file}")
     _check_distinct_files(input_file, output_file, output_archived, db_path)
 
-    conn = sqlite3.connect(db_path, timeout=30.0)
-    conn.execute("PRAGMA query_only=ON;")
-    recovery_message: str | None = None
+    recovery_error: OutputFileError | _OutputInterrupted | None = None
     try:
-        if target_url is not None:
-            # Pin the validated snapshot across all lookup batches.
-            conn.execute("BEGIN")
-            _check_cache_tables(conn, db_path)
-            if not _CacheValidation(conn, target_url, key_opts, None).reusable:
-                raise CacheError(
-                    f"Cache changed before matching: {db_path}. Run again."
-                )
+        with (
+            closing(sqlite3.connect(db_path, timeout=30.0)) as conn,
+            ExitStack() as files,
+        ):
+            conn.execute("PRAGMA query_only=ON;")
+            if target_url is not None:
+                # Pin the validated snapshot across all lookup batches.
+                conn.execute("BEGIN")
+                _check_cache_tables(conn, db_path)
+                if not _CacheValidation(conn, target_url, key_opts, None).reusable:
+                    raise CacheError(
+                        f"Cache changed before matching: {db_path}. Run again."
+                    )
 
-        total_lines = count_input_lines(input_file)
+            total_lines = count_input_lines(input_file)
 
-        with ExitStack() as files:
             destinations: list[TextIO] = []
             direct: list[TextIO] = []
             retained: set[str] = set()
@@ -2010,22 +2016,29 @@ def scan_input_against_db(
                     ) from OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), dest.name)
             for temp, dest in staged:
                 try:
+                    retained.add(temp.name)
                     dest.truncate(0)
                     shutil.copyfileobj(temp, dest)
                     dest.flush()
+                except KeyboardInterrupt as error:
+                    recovery_error = _OutputInterrupted(
+                        f"Interrupted while writing {dest.name}. Complete results saved at {temp.name}"
+                    )
+                    raise recovery_error from error
                 except OSError as error:
-                    retained.add(temp.name)
-                    recovery_message = f"Cannot write {dest.name}: {error}. Complete results saved at {temp.name}"
-                    raise OutputFileError(recovery_message) from error
+                    recovery_error = OutputFileError(
+                        f"Cannot write {dest.name}: {error}. Complete results saved at {temp.name}"
+                    )
+                    raise recovery_error from error
+                else:
+                    retained.remove(temp.name)
 
         return total_count, not_count, arch_count
-    except OSError as error:
-        # Closing a buffered output can retry a failed flush during ExitStack cleanup.
-        if recovery_message is not None:
-            raise OutputFileError(recovery_message) from error
+    except (OSError, KeyboardInterrupt) as error:
+        # A failed flush or a second interrupt during cleanup can mask the recovery path.
+        if recovery_error is not None and error is not recovery_error:
+            raise recovery_error from error
         raise
-    finally:
-        conn.close()
 
 
 def _output_path(value: str) -> str:
@@ -2327,6 +2340,9 @@ examples:
             )
             logger.error(f"Otherwise, {next_step} to resume.")
         return 1
+    except _OutputInterrupted as error:
+        logger.error("%s", error)
+        return 130
     except KeyboardInterrupt as error:
         if temp_db is not None:
             logger.error(
