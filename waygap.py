@@ -1480,6 +1480,13 @@ def ensure_archived_db(
     conn = open_db(cache_file)
     try:
         cache = _CacheValidation(conn, target_url, key_opts, page_size)
+        if not cache.meta and cache.columns_ok:
+            # Another fetch may have claimed this empty cache since the first read.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cache = _CacheValidation(conn, target_url, key_opts, page_size)
+                if not cache.meta and cache.columns_ok:
+                    write_meta(conn, {**cache.expected, "completed": "0"})
         meta = cache.meta
         expected = cache.expected
         if cache.reusable:
@@ -1540,9 +1547,6 @@ def ensure_archived_db(
                 "Re-run with the same settings as before to reuse it. "
                 "Use --refresh to replace it, or --cache to choose another file."
             )
-
-        if not cache.params_match:
-            write_meta(conn, {**expected, "completed": "0"})
 
         # A stopped resumeKey fetch continues from its saved key without
         # asking showNumPages: if pagination had become available, its full

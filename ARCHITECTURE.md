@@ -60,6 +60,10 @@ flowchart TD
 | `archived` | `(key TEXT PRIMARY KEY) WITHOUT ROWID` | Set of surt keys only (`original` is not stored) |
 | `pages_done` | `(page INTEGER PRIMARY KEY)` | Fetched page numbers, used to resume an interrupted fetch |
 
+When `meta` is empty, a fetch rechecks the cache identity and saves the initial
+settings in one write transaction. This prevents two targets from claiming
+the same cache. The transaction ends before the first CDX request.
+
 The `page_size` entry in `meta` is required. Matching against completed results
 uses only the stored URL keys, so the page size can differ. Continuing a fetch
 requires the original page size to preserve page boundaries. This also applies
