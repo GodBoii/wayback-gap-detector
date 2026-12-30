@@ -1766,14 +1766,15 @@ def check_output_writable(output_file: str) -> None:
             # A dangling symlink: the scan would create the link's target.
             _probe_new_output(os.path.realpath(output_file))
             return
-        parent = Path(output_file).absolute().parent
-        if parent.is_dir():
-            _probe_new_output(output_file)
-            return
+        # Windows can accept a trailing separator when probing a new file.
         if output_file.endswith(tuple(filter(None, (os.sep, os.altsep)))):
             raise IsADirectoryError(
                 errno.EISDIR, os.strerror(errno.EISDIR), output_file
             )
+        parent = Path(output_file).absolute().parent
+        if parent.is_dir():
+            _probe_new_output(output_file)
+            return
         ancestor = parent
         while not ancestor.exists() and ancestor != ancestor.parent:
             ancestor = ancestor.parent
