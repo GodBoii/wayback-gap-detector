@@ -210,6 +210,7 @@ Issues and pull requests are welcome; please keep each PR to one logical change.
 - [Moaz-Khur](https://github.com/Moaz-Khur)
 - [CraftCamp1](https://github.com/CraftCamp1)
 - [GodBoii](https://github.com/GodBoii)
+- [Bynlk](https://github.com/Bynlk)
 
 ---
 
