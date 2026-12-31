@@ -428,6 +428,46 @@ def _try_normalize_key(
         return None
 
 
+def _target_scope(target_url: str | None) -> Callable[[str], bool] | None:
+    """Approximate the documented CDX scope using its lenient surt keys.
+
+    Do not guess the scope of other wildcard forms, or conflate strict local
+    matching settings with the server's query range. Prefix queries preserve
+    the trailing slash, but our matching keys treat the directory URL with
+    and without that slash as equivalent.
+    """
+    if not target_url:
+        return None
+    target = target_url.strip()
+    domain = target.startswith("*.")
+    prefix = target.endswith("/*")
+    if domain:
+        target = target[2:]
+    if prefix:
+        target = target[:-1]
+    if "*" in target:
+        return None
+    try:
+        target_key = normalize_key(target)
+    except ValueError:
+        return None
+    host, separator, path = target_key.partition(")")
+    if not host or not separator:
+        return None
+    if domain:
+        # The CDX domain range is based on the host, not the path. A colon in
+        # the target host can be a port or IPv6 literal, not a domain label.
+        if ":" in host:
+            return None
+        return lambda key: key.startswith((host + ")/", host + ","))
+    if prefix:
+        if "?" in path:
+            return None
+        base = target_key.rstrip("/")
+        return lambda key: key == base or key.startswith((base + "/", base + "?"))
+    return lambda key: key == target_key
+
+
 _CDX_ROW_CONTEXT = "in a CDX row, skipping it"
 
 
@@ -2060,6 +2100,9 @@ def scan_input_against_db(
             total_count = 0
             not_count = 0
             arch_count = 0
+            scope = _target_scope(target_url)
+            outside_count = 0
+            outside_examples: list[str] = []
             # (original line, surt key); the key is None for an unparsable URL,
             # which is reported as unarchived.
             batch: list[tuple[str, str | None]] = []
@@ -2096,11 +2139,35 @@ def scan_input_against_db(
                         key = _try_normalize_key(
                             original_url, key_opts, _input_context(line_no)
                         )
+                        if scope is not None and key is not None:
+                            # A separate lenient key is only needed in strict mode.
+                            try:
+                                scope_key = (
+                                    normalize_key(original_url) if key_opts else key
+                                )
+                            except ValueError:
+                                scope_key = None
+                            if scope_key is not None and not scope(scope_key):
+                                outside_count += 1
+                                if len(outside_examples) < 3:
+                                    example = original_url[:200] + (
+                                        "…" if len(original_url) > 200 else ""
+                                    )
+                                    outside_examples.append(repr(example))
                         batch.append((original_url, key))
                         if len(batch) >= batch_size:
                             _flush()
                         bar.update(1)
                     _flush()
+                    if outside_count:
+                        logger.warning(
+                            "%d input URL%s outside TARGET_URL (examples: %s). "
+                            "These URLs may be reported as unarchived even if archived. "
+                            "Check them separately with a matching target.",
+                            outside_count,
+                            "" if outside_count == 1 else "s",
+                            ", ".join(outside_examples),
+                        )
             # Flush both results before measuring free space. Truncating a sparse
             # file or a shared extent may release less than its logical size.
             for temp, _ in staged:

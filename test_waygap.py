@@ -8141,3 +8141,158 @@ def test_matching_keeps_snapshot_across_batches(tmp_path, completed_cache):
             )
         assert count_archived(writer) == 2
     assert output.read_text(encoding="utf-8").splitlines() == [_P[1]]
+
+
+@pytest.mark.parametrize(
+    ("target", "in_scope", "outside"),
+    [
+        (
+            "https://example.com/*",
+            ["http://www2.example.com/a", "HTTPS://EXAMPLE.COM/B"],
+            [
+                "https://sub.example.com/a",
+                "https://example.com.evil/a",
+                "https://other.example/a",
+            ],
+        ),
+        (
+            "https://example.com/blog/*",
+            [
+                "https://example.com/Blog/post",
+                "http://example.com/blog/",
+                "https://example.com/blog/?x=1",
+            ],
+            [
+                "https://example.com/blog-old/post",
+                "https://example.com/else",
+                "https://sub.example.com/blog/post",
+            ],
+        ),
+        (
+            "*.example.com",
+            ["https://example.com/", "https://deep.sub.example.com/path"],
+            ["https://example.com.evil/", "https://notexample.com/"],
+        ),
+        (
+            "https://example.com/page?b=2&a=1",
+            ["http://www.example.com/PAGE?A=1&B=2#fragment"],
+            ["https://example.com/page?b=3&a=1", "https://example.com/other"],
+        ),
+    ],
+)
+def test_matching_warns_for_urls_outside_target_without_changing_results(
+    tmp_path, caplog, target, in_scope, outside
+):
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, {}, None), "mode": "pagination"})
+        # A cache match keeps its existing behavior even if the local scope diagnostic is stricter.
+        insert_urls(conn, [normalize_key(in_scope[0]), normalize_key(outside[0])])
+        waygap.set_completed(conn)
+    source, missing, archived = (
+        tmp_path / name for name in ("urls.txt", "missing.txt", "archived.txt")
+    )
+    urls = [in_scope[0], outside[0], *in_scope[1:], *outside[1:]]
+    source.write_text("\n".join(urls) + "\n", encoding="utf-8")
+    with patch(
+        "requests.Session", side_effect=AssertionError("No CDX request expected")
+    ):
+        counts = scan_input_against_db(
+            str(source),
+            cache,
+            output_file=str(missing),
+            output_archived=str(archived),
+            target_url=target,
+            batch_size=1,
+        )
+    assert counts == (len(urls), len(urls) - 2, 2)
+    assert archived.read_text(encoding="utf-8").splitlines() == urls[:2]
+    assert missing.read_text(encoding="utf-8").splitlines() == urls[2:]
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "outside TARGET_URL" in record.message
+    ]
+    assert len(warnings) == 1
+    assert f"{len(outside)} input URLs outside TARGET_URL" in warnings[0]
+    assert all(url in warnings[0] for url in outside)
+    assert all(url not in warnings[0] for url in in_scope)
+
+
+def test_scope_warning_is_bounded_and_counts_input_rows(tmp_path, caplog):
+    target = "example.com/*"
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, {}, None), "mode": "pagination"})
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    outside = [f"https://outside.example/{n}" for n in range(10)]
+    source.write_text(
+        "\n".join(
+            [
+                "https://example.com/a",
+                *outside,
+                outside[0],
+                "",
+                "https://example.com:99999/b",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert scan_input_against_db(
+        str(source), cache, target_url=target, batch_size=2
+    ) == (13, 13, 0)
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "outside TARGET_URL" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "11 input URLs outside TARGET_URL" in warnings[0]
+    assert all(url in warnings[0] for url in outside[:3])
+    assert all(url not in warnings[0] for url in outside[3:])
+    assert (
+        "99999" not in warnings[0]
+    )  # Unparseable inputs already have their own warning.
+
+
+def test_scope_uses_cdx_normalization_even_with_strict_lookup_keys(tmp_path, caplog):
+    target = "https://example.com/Blog/*"
+    opts = build_key_opts(False, False, False)
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, opts, None), "mode": "pagination"})
+        insert_urls(conn, [normalize_key("https://example.com/Blog/x", opts)])
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    source.write_text(
+        "http://www.example.com/blog/X\nhttps://example.com/Blog/x\nhttps://example.com/beyond\n",
+        encoding="utf-8",
+    )
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        3,
+        2,
+        1,
+    )
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "outside TARGET_URL" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "1 input URL outside TARGET_URL" in warnings[0]
+    assert "https://example.com/beyond" in warnings[0]
+    assert "www.example.com" not in warnings[0]
+
+
+def test_scope_warning_skips_unknown_wildcard_pattern(tmp_path, caplog):
+    target = "https://example.com/*/path"
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, {}, None), "mode": "pagination"})
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    source.write_text("https://other.example/a\n", encoding="utf-8")
+    assert scan_input_against_db(str(source), cache, target_url=target) == (1, 1, 0)
+    assert "outside TARGET_URL" not in caplog.text
