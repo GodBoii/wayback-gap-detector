@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -29,8 +30,9 @@ import weakref
 import zlib
 from datetime import UTC, datetime, timedelta
 from http.client import RemoteDisconnected
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock, patch
+from urllib.parse import unquote
 
 import pytest
 import requests
@@ -2345,7 +2347,7 @@ class TestResumeKeyCache(unittest.TestCase):
             _error_messages(logs.records),
             [
                 f"Cache database error for {self.cache}: disk full. "
-                "If the cache is corrupt, use --refresh to rebuild it."
+                "If you suspect corruption, use --refresh for a recognized cache or choose a different --cache path."
             ],
         )
         keys, meta = self._state()
@@ -2392,7 +2394,7 @@ class TestResumeKeyCache(unittest.TestCase):
             _error_messages(logs.records),
             [
                 f"Cache database error for {self.cache}: checkpoint full. "
-                "If the cache is corrupt, use --refresh to rebuild it."
+                "If you suspect corruption, use --refresh for a recognized cache or choose a different --cache path."
             ],
         )
 
@@ -5463,6 +5465,7 @@ def test_cache_reuse_reports_build_time_and_refresh_hint(
     )
     assert f"built at: {display_time}" in reuse
     assert ("--refresh" in reuse) == refresh_hint
+    assert ("different --cache" in reuse) == refresh_hint
     with sqlite3.connect(cache) as conn:
         assert read_meta(conn) == meta
 
@@ -5481,7 +5484,7 @@ def test_cache_reuse_with_null_build_time(tmp_path, caplog):
         r.message for r in caplog.records if "Reusing completed cache" in r.message
     )
     assert "built at: unknown" in reuse
-    assert "--refresh" in reuse
+    assert "--refresh" in reuse and "different --cache" in reuse
     with sqlite3.connect(cache) as conn:
         assert read_meta(conn)["built_at"] is None
 
@@ -5676,34 +5679,46 @@ def test_corrupt_cache_raises_contextual_cache_error(tmp_path):
     with pytest.raises(CacheError) as caught:
         open_db(str(cache))
     assert str(cache) in str(caught.value)
-    assert "--refresh" in str(caught.value)
+    assert "different --cache" in str(caught.value)
+    assert "--refresh" not in str(caught.value)
     assert isinstance(caught.value.__cause__, sqlite3.Error)
     assert cache.read_bytes() == original
 
 
+@pytest.mark.parametrize("no_cache", [False, True])
 @pytest.mark.parametrize("stage", ["fetch", "count", "scan"])
-def test_cli_sqlite_errors_name_cache_and_recovery(tmp_path, caplog, stage):
+def test_cli_sqlite_errors_name_cache_and_recovery(tmp_path, caplog, stage, no_cache):
     cache = tmp_path / "cache.db"
     input_file = tmp_path / "urls.txt"
     input_file.write_text("https://example.com/\n", encoding="utf-8")
     conn = open_db(str(cache))
     conn.close()
     failure = sqlite3.OperationalError("database is locked")
+    failure.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    argv = ["waygap.py", TARGET, "--input", str(input_file), "--cache", str(cache)]
+    if no_cache:
+        argv.append("--no-cache")
     with (
+        patch("sys.argv", argv),
         patch(
-            "sys.argv",
-            ["waygap.py", TARGET, "--input", str(input_file), "--cache", str(cache)],
-        ),
-        patch("waygap.ensure_archived_db", return_value=str(cache)) as fetch,
+            "waygap.ensure_archived_db", side_effect=lambda target, path, **kw: path
+        ) as fetch,
         patch("waygap.count_archived", return_value=0) as count,
         patch("waygap.scan_input_against_db", return_value=(1, 1, 0)) as scan,
         caplog.at_level("ERROR", logger="waygap"),
     ):
         {"fetch": fetch, "count": count, "scan": scan}[stage].side_effect = failure
         assert main() == 1
-    assert str(cache) in caplog.text
     assert "database is locked" in caplog.text
-    assert "--refresh" in caplog.text
+    if no_cache:
+        temp = Path(fetch.call_args.args[1])
+        assert str(temp) in caplog.text and not temp.exists()
+        assert "Re-run the same command to start from the beginning." in caplog.text
+        assert "same cache" not in caplog.text
+    else:
+        assert str(cache) in caplog.text
+        assert "Retry with the same cache after the lock is released" in caplog.text
+    assert "--refresh" not in caplog.text and "--cache" not in caplog.text
     assert "Unexpected error" not in caplog.text
 
 
@@ -5732,16 +5747,34 @@ def test_unexpected_error_traceback_requires_verbose(tmp_path, caplog, verbose):
     assert ("Traceback (most recent call last)" in caplog.text) is verbose
 
 
-def test_cli_corrupt_cache_fails_before_network_and_preserves_file(tmp_path, caplog):
+def _write_unreadable_cache(cache, kind):
+    if kind == "text":
+        cache.write_bytes(b"not a database" * 32)
+    else:
+        open_db(str(cache)).close()
+        cache.write_bytes(cache.read_bytes()[:100])
+
+
+@pytest.mark.parametrize("kind", ["text", "truncated"])
+def test_cli_corrupt_cache_fails_before_network_and_preserves_file(
+    tmp_path, caplog, kind
+):
     cache = tmp_path / "cache.db"
-    original = b"not a database" * 32
-    cache.write_bytes(original)
+    _write_unreadable_cache(cache, kind)
+    original = cache.read_bytes()
     input_file = tmp_path / "urls.txt"
     input_file.write_text("https://example.com/\n", encoding="utf-8")
     with (
         patch(
             "sys.argv",
-            ["waygap.py", TARGET, "--input", str(input_file), "--cache", str(cache)],
+            [
+                "waygap.py",
+                "https://example.com/*",
+                "--input",
+                str(input_file),
+                "--cache",
+                str(cache),
+            ],
         ),
         patch("requests.Session") as session,
         caplog.at_level("ERROR", logger="waygap"),
@@ -5749,7 +5782,8 @@ def test_cli_corrupt_cache_fails_before_network_and_preserves_file(tmp_path, cap
         assert main() == 1
     session.assert_not_called()
     assert str(cache) in caplog.text
-    assert "--refresh" in caplog.text
+    assert "different --cache" in caplog.text
+    assert "--refresh" not in caplog.text
     assert "Unexpected error" not in caplog.text
     assert "Traceback" not in caplog.text
     assert cache.read_bytes() == original
@@ -5760,6 +5794,20 @@ def test_cache_connection_failure_is_contextual(tmp_path):
         open_db(str(tmp_path))
     assert str(tmp_path) in str(caught.value)
     assert isinstance(caught.value.__cause__, sqlite3.Error)
+
+
+def test_existing_cache_connection_failure_preserves_file(completed_cache):
+    before = completed_cache.read_bytes()
+    failure = sqlite3.OperationalError("cannot open database")
+    with (
+        patch("sqlite3.connect", side_effect=failure),
+        pytest.raises(CacheError) as caught,
+    ):
+        open_db(str(completed_cache))
+    assert caught.value.__cause__ is failure
+    assert "different --cache" in str(caught.value)
+    assert "--refresh" not in str(caught.value)
+    assert completed_cache.read_bytes() == before
 
 
 @pytest.mark.parametrize("stage", ["request", "normalize", "insert"])
@@ -5946,7 +5994,7 @@ def test_resumekey_interrupt_does_not_hint_after_checkpoint_write_failure(
         problem = "flush failed" if failure == "flush" else "checkpoint write failed"
         expected = (
             f"Cache database error for {cache}: {problem}. "
-            "If the cache is corrupt, use --refresh to rebuild it."
+            "If you suspect corruption, use --refresh for a recognized cache or choose a different --cache path."
         )
     assert _error_messages(caplog.records) == [expected]
     with sqlite3.connect(cache) as conn:
@@ -6588,7 +6636,7 @@ def test_resumekey_non_request_error_hints_kept_key(
 
 
 @pytest.mark.parametrize("option", ["normal", "refresh", "no_cache"])
-@pytest.mark.parametrize("failure", ["rows", "completed"])
+@pytest.mark.parametrize("failure", ["rows", "completed", "locked"])
 def test_resumekey_cache_write_failure_hints_kept_key(
     tmp_path, monkeypatch, caplog, failure, option
 ):
@@ -6616,6 +6664,10 @@ def test_resumekey_cache_write_failure_hints_kept_key(
 
         def set_completed(conn, done=True):
             if done:
+                if failure == "locked":
+                    error = sqlite3.OperationalError("database table is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_LOCKED_SHAREDCACHE
+                    raise error
                 raise sqlite3.OperationalError("disk full")
             complete(conn, done)
 
@@ -6629,12 +6681,21 @@ def test_resumekey_cache_write_failure_hints_kept_key(
     used = temp_dbs[0] if option == "no_cache" else cache
     expected = [
         f"Cache database error for {used}: disk full. "
-        "If the cache is corrupt, use --refresh to rebuild it."
+        "If you suspect corruption, use --refresh for a recognized cache or choose a different --cache path."
     ]
+    if failure == "locked":
+        hint = (
+            "Re-run the same command to start from the beginning."
+            if option == "no_cache"
+            else "Retry with the same cache after the lock is released."
+        )
+        expected = [
+            f"Cache database error for {used}: database table is locked. {hint}"
+        ]
     if option == "normal":
-        expected.append("Otherwise, re-run the same command to resume.")
+        expected.append("To resume, re-run the same command.")
     elif option == "refresh":
-        expected.append("Otherwise, remove --refresh and re-run the command to resume.")
+        expected.append("To resume, remove --refresh and re-run the command.")
     assert _error_messages(caplog.records) == expected
     if option != "no_cache":
         keys, meta = _cache_state(cache)
@@ -6815,7 +6876,7 @@ def test_pagination_cache_error_ignores_old_resume_key(tmp_path, monkeypatch, ca
     assert not any("resumeKey" in p for p in sent)
     assert _error_messages(caplog.records) == [
         f"Cache database error for {cache}: disk full. "
-        "If the cache is corrupt, use --refresh to rebuild it."
+        "If you suspect corruption, use --refresh for a recognized cache or choose a different --cache path."
     ]
     _, meta = _cache_state(cache)
     assert meta.get("resume_key") == "KEY1"
@@ -7252,6 +7313,7 @@ def test_incompatible_cache_requires_refresh(
     with pytest.raises(CacheError, match="--refresh") as error:
         ensure_archived_db(target, str(cache), key_opts=opts, page_size=size)
     message = str(error.value)
+    assert "different --cache" in message and "recognized" in message
     if change in {"target", "profile", "missing_size"}:
         assert "different settings" in message
         assert message.index("same settings") < message.index("--refresh")
@@ -7328,6 +7390,576 @@ def test_cli_reuse_intact_cache(tmp_path, monkeypatch, completed_cache):
     assert _run_resumekey_cli(tmp_path, monkeypatch, get, cache=completed_cache) == 0
     get.assert_not_called()
     assert (tmp_path / "not_archived.txt").read_bytes() == b""
+
+
+_CACHE_TARGET = "https://example.com/*"
+
+
+@pytest.fixture
+def refresh_cli(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    Path("urls.txt").write_text("https://example.com/\n", encoding="utf-8")
+
+    def snapshot():
+        return {
+            p: p.readlink() if p.is_symlink() else p.read_bytes()
+            for p in tmp_path.iterdir()
+        }
+
+    def run(cache, *options, refresh=True, reject=None, get=None, status=0):
+        caplog.clear()
+        argv = ["waygap", _CACHE_TARGET, "--input", "urls.txt"]
+        if cache is None:
+            cache = Path("archived_cdx.db")
+        else:
+            argv.extend(["--cache", str(cache)])
+        if refresh:
+            argv.append("--refresh")
+        monkeypatch.setattr("sys.argv", [*argv, *options])
+        if get is None:
+            get = MagicMock(
+                side_effect=_resumekey_route({None: [["original"], [_P[1]]]})
+            )
+        monkeypatch.setattr(
+            "requests.Session", MagicMock(return_value=MagicMock(get=get))
+        )
+        before = snapshot() if reject else {}
+        with (
+            caplog.at_level(logging.INFO, logger="waygap"),
+            patch("os.remove", wraps=os.remove) as remove,
+        ):
+            assert main() == (1 if reject else status)
+        if reject:
+            get.assert_not_called()
+            assert snapshot() == before
+            assert not any(
+                Path(c.args[0]).absolute() in before for c in remove.call_args_list
+            )
+            assert "Removing existing cache" not in caplog.text
+            assert str(cache) in caplog.text
+            assert reject in caplog.text
+            assert "different --cache" in caplog.text
+            assert "--refresh" not in caplog.text
+            assert "retry" not in caplog.text.lower()
+        elif refresh:
+            get.assert_called()
+            if "--no-cache" not in options:
+                keys, meta = _cache_state(cache)
+                assert keys == {normalize_key(_P[1])}
+                assert meta["completed"] == "1"
+                assert "resume_key" not in meta
+        return get
+
+    return run
+
+
+@pytest.mark.parametrize("default", [False, True])
+@pytest.mark.parametrize(
+    "kind",
+    ["text", "delete", "wal", "meta", "archived", "pages_done", "truncated", "denied"],
+)
+def test_refresh_rejects_unrecognized_file(refresh_cli, kind, default):
+    cache = Path("archived_cdx.db" if default else "other.txt")
+    reason = "missing required tables"
+    if kind in {"text", "truncated"}:
+        _write_unreadable_cache(cache, kind)
+        reason = "cannot read"
+    elif kind in {"delete", "wal"}:
+        with contextlib.closing(sqlite3.connect(cache)) as conn:
+            assert conn.execute(f"PRAGMA journal_mode={kind}").fetchone() == (kind,)
+            conn.execute("CREATE TABLE items(id)")
+    elif kind == "denied":
+        open_db(str(cache)).close()
+        reason = "access denied"
+    else:
+        with contextlib.closing(open_db(str(cache))) as conn:
+            conn.execute(f"DROP TABLE {kind}")
+
+    options = []
+    if kind != "text":
+        Path("not_archived.txt").write_bytes(b"previous result\n")
+        options = ["--output-archived", "archived.txt"]
+    sidecars_at_close = []
+
+    class InspectionConnection(sqlite3.Connection):
+        def close(self):
+            sidecars_at_close.append(list(cache.parent.glob(f"{cache.name}-*")))
+            super().close()
+
+    connect = sqlite3.connect
+    with patch("sqlite3.connect", wraps=connect) as mocked:
+        if kind == "denied":
+            mocked.side_effect = sqlite3.OperationalError("access denied")
+        elif kind == "wal":
+            mocked.side_effect = lambda *a, **kw: connect(
+                *a, factory=InspectionConnection, **kw
+            )
+        refresh_cli(None if default else cache, *options, reject=reason)
+    if kind == "wal":
+        assert sidecars_at_close == [[]]
+
+
+@pytest.mark.parametrize(
+    "kind", ["different", "extra_column", "internal", "extra_table"]
+)
+def test_refresh_table_set(refresh_cli, kind):
+    cache = Path("other #%.db")
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        if kind == "different":
+            for table in ("meta", "archived", "pages_done"):
+                conn.execute(f"CREATE TABLE {table}(id)")
+        else:
+            conn.execute("CREATE TABLE MeTa(k, v, extra)")
+            conn.execute("CREATE TABLE ARCHIVED(key, extra)")
+            conn.execute("CREATE TABLE Pages_Done(page, extra)")
+        if kind == "internal":
+            conn.execute("ANALYZE")
+            assert conn.execute("SELECT * FROM sqlite_stat1").fetchall() == []
+        elif kind == "extra_table":
+            conn.execute("CREATE TABLE items(id)")
+    refresh_cli(cache, reject="items" if kind == "extra_table" else None)
+
+
+def test_refresh_preserves_empty_file(refresh_cli):
+    cache = Path("empty.db")
+    cache.touch()
+    refresh_cli(cache, reject="empty file")
+
+
+def _cache_pages(url, params, **kwargs):
+    if "showNumPages" in params:
+        return _json_response(3)
+    return _json_response([["original"], [_P[1]]])
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "absent",
+        "initialized",
+        "pagination",
+        "resumekey",
+        "completed",
+        "target",
+        "settings",
+        "version",
+        "legacy",
+    ],
+)
+def test_refresh_supported_paths(refresh_cli, kind):
+    cache = Path("cache.db")
+    if kind == "initialized":
+        open_db(str(cache)).close()
+    elif kind != "absent":
+        with contextlib.closing(open_db(str(cache))) as conn:
+            meta = expected_meta(_CACHE_TARGET, {}, None)
+            if kind == "target":
+                meta["target_url"] = "https://other.example/*"
+            elif kind == "settings":
+                meta["key_profile"] = key_profile(build_key_opts(True, False))
+            elif kind == "version":
+                meta["schema_v"] = "old"
+            elif kind == "pagination":
+                meta.update(mode=kind, num_pages="3")
+                mark_page_done(conn, 0)
+                mark_page_done(conn, 1)
+            elif kind == "resumekey":
+                meta.update(
+                    mode=kind, resume_key="KEY1", resumekey_v=RESUMEKEY_FETCH_VERSION
+                )
+            write_meta(conn, meta)
+            insert_urls(conn, [normalize_key(_P[0])])
+            waygap.set_completed(conn, kind not in {"pagination", "resumekey"})
+            if kind == "legacy":
+                conn.execute("ALTER TABLE archived RENAME COLUMN key TO url")
+    pages = MagicMock(side_effect=_cache_pages) if kind == "pagination" else None
+    get = refresh_cli(cache, get=pages)
+    requests_sent = [call.kwargs["params"] for call in get.call_args_list]
+    assert "showNumPages" in requests_sent[0]
+    assert all("resumeKey" not in params for params in requests_sent)
+    if kind == "pagination":
+        assert sorted(p["page"] for p in requests_sent[1:]) == [0, 1, 2]
+
+
+def test_cache_text_with_and_without_no_cache(refresh_cli):
+    cache = Path("other.txt")
+    cache.write_bytes(b"keep me\n")
+    with patch("waygap.ensure_archived_db", wraps=ensure_archived_db) as ensure:
+        refresh_cli(cache, "--no-cache")
+    temp = Path(ensure.call_args.args[1])
+    assert temp != cache and not temp.exists()
+    assert cache.read_bytes() == b"keep me\n"
+    refresh_cli(cache, refresh=False, reject="cannot read")
+
+
+def test_refresh_after_damaged_cache_backup(refresh_cli):
+    cache = Path("damaged.db")
+    open_db(str(cache)).close()
+    damaged = b"X" * 16 + cache.read_bytes()[16:]
+    cache.write_bytes(damaged)
+    refresh_cli(cache, reject="cannot read")
+    backup = cache.rename("damaged.db.bak")
+    refresh_cli(cache)
+    assert backup.read_bytes() == damaged
+
+
+def _cache_link(target):
+    link = Path("link.db")
+    try:
+        link.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"cannot create symlinks: {error}")
+    return link
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-journal", "-shm"])
+@pytest.mark.parametrize("content", [b"", b"pending"])
+@pytest.mark.parametrize("kind", ["current", "empty", "absent"])
+@pytest.mark.parametrize("location", ["direct", "link", "target"])
+def test_refresh_preserves_sidecars(refresh_cli, suffix, content, kind, location):
+    cache = Path("cache.db")
+    if kind == "current":
+        open_db(str(cache)).close()
+    elif kind == "empty":
+        cache.touch()
+    path = cache if location == "direct" else _cache_link(cache)
+    base = path if location == "link" else cache
+    Path(f"{base}{suffix}").write_bytes(content)
+    reason = (
+        "broken symbolic link" if location != "direct" and kind == "absent" else suffix
+    )
+    with patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
+        refresh_cli(path, reject=reason)
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["fifo", "current", "empty", "text", "dangling"])
+def test_refresh_special_and_symlink_paths(refresh_cli, kind):
+    if kind == "fifo":
+        cache = Path("link.db")
+        cache.touch()
+        fifo = os.stat_result((stat.S_IFIFO, *cache.stat()[1:]))
+
+        def mock_fifo(original):
+            def check(path, *args, **kwargs):
+                if path == str(cache) or path == cache:
+                    return fifo
+                return original(path, *args, **kwargs)
+
+            return check
+
+        with (
+            patch("os.stat", mock_fifo(os.stat)),
+            patch("os.lstat", mock_fifo(os.lstat)),
+            patch(
+                "sqlite3.connect", side_effect=sqlite3.OperationalError("opened FIFO")
+            ) as connect,
+        ):
+            refresh_cli(cache, reject="regular file")
+        connect.assert_not_called()
+        return
+
+    target = Path("target.db")
+    if kind == "current":
+        open_db(str(target)).close()
+    elif kind == "empty":
+        target.touch()
+    elif kind == "text":
+        target.write_bytes(b"keep me\n")
+    link = _cache_link(target)
+    before = target.read_bytes() if target.exists() else None
+    reasons = {
+        "empty": "empty file",
+        "text": "cannot read",
+        "dangling": "broken symbolic link",
+    }
+    refresh_cli(link, reject=reasons.get(kind))
+    if kind == "current":
+        assert not link.is_symlink()
+    else:
+        assert link.is_symlink() and link.readlink() == target
+    assert (target.read_bytes() if target.exists() else None) == before
+
+
+@pytest.mark.parametrize(
+    ("prefix", "uri_prefix"),
+    [
+        (r"\\server\share", "file:////server/share/"),
+        (r"\\?\UNC\server\share", "file:////%3F/UNC/server/share/"),
+    ],
+)
+@pytest.mark.parametrize("result", ["match", "mismatch", "missing", "empty", "error"])
+def test_refresh_unc_target(refresh_cli, prefix, uri_prefix, result):
+    cache = Path("cache.db")
+    open_db(str(cache)).close()
+    other = Path("other.db")
+    open_db(str(other)).close()
+    target = PureWindowsPath(prefix, "保存 #%.db")
+    resolve = Path.resolve
+    connect = sqlite3.connect
+    inspection = MagicMock(spec=sqlite3.Connection)
+    uris = []
+
+    def resolve_cache(path, strict=False):
+        if path == cache and strict:
+            return target
+        return resolve(path, strict=strict)
+
+    def open_local(path, **kwargs):
+        if not kwargs.get("uri"):
+            return connect(path, **kwargs)
+        uris.append(path)
+        local = connect(other if result == "mismatch" else cache)
+
+        def execute(sql):
+            if sql.lower().startswith("pragma database_list"):
+                if result == "missing":
+                    return iter([])
+                if result == "empty":
+                    return iter([(0, "main", "")])
+            return local.execute(sql)
+
+        inspection.execute.side_effect = execute
+        inspection.close.side_effect = local.close
+        return inspection
+
+    with (
+        patch.object(Path, "resolve", resolve_cache),
+        patch("waygap._lstat_if_present", return_value=None) as inspect,
+        patch("sqlite3.connect", side_effect=open_local),
+        patch("os.path.samefile", wraps=os.path.samefile) as samefile,
+    ):
+        info = cache.lstat()
+        inspect.side_effect = lambda path: info if path == str(cache) else None
+        if result == "error":
+            samefile.side_effect = PermissionError("access denied")
+        reason = {"match": None, "error": "access denied"}.get(
+            result, "inspection target"
+        )
+        refresh_cli(cache, reject=reason)
+    inspection.close.assert_called_once()
+    (uri,) = uris
+    assert uri == f"{uri_prefix}%E4%BF%9D%E5%AD%98%20%23%25.db?mode=ro&immutable=1"
+    assert unquote(uri.removeprefix("file://").split("?")[0]) == target.as_posix()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended drive path")
+@pytest.mark.parametrize("kind", ["cache", "extra_table", "sidecar", "text"])
+def test_refresh_extended_local_path(tmp_path, refresh_cli, kind):
+    cache = tmp_path / "保存 #%.db"
+    target = Path("\\\\?\\" + str(cache))
+    if kind == "text":
+        cache.write_bytes(b"keep me\n")
+    else:
+        with contextlib.closing(open_db(str(cache))) as conn:
+            insert_urls(conn, [normalize_key(_P[0])])
+            if kind == "extra_table":
+                conn.execute("CREATE TABLE items(id)")
+        if kind == "sidecar":
+            Path(f"{cache}-shm").touch()
+    reasons = {"extra_table": "items", "sidecar": "-shm", "text": "cannot read"}
+    refresh_cli(target, reject=reasons.get(kind))
+
+
+@pytest.fixture
+def https_cache(refresh_cli):
+    cache = Path("cache.db")
+    with contextlib.closing(open_db(str(cache))) as conn:
+        write_meta(
+            conn,
+            {
+                **expected_meta(_CACHE_TARGET, {}, None),
+                "mode": "pagination",
+                "num_pages": "2",
+                "completed": "0",
+            },
+        )
+        insert_urls(conn, [normalize_key("https://example.com/")])
+        mark_page_done(conn, 0)
+        mark_page_done(conn, 1)
+    return cache
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_cache_without_page_column(https_cache, refresh_cli, caplog, completed):
+    with contextlib.closing(sqlite3.connect(https_cache)) as conn:
+        waygap.set_completed(conn, completed)
+        conn.execute("ALTER TABLE pages_done RENAME COLUMN page TO id")
+    before = https_cache.read_bytes()
+    get = refresh_cli(
+        https_cache,
+        refresh=False,
+        get=MagicMock(side_effect=_cache_pages),
+        status=0 if completed else 1,
+    )
+    if completed:
+        get.assert_not_called()
+        assert Path("not_archived.txt").read_bytes() == b""
+    else:
+        get.assert_called_once()
+        assert "showNumPages" in get.call_args.kwargs["params"]
+        assert "pages_done" in caplog.text
+        assert "--refresh" in caplog.text
+        assert "different --cache" in caplog.text
+    assert https_cache.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "stage", ["tables", "meta", "columns", "progress", "read_only"]
+)
+def test_cache_lock_retry_hint(https_cache, refresh_cli, caplog, stage):
+    query = {
+        "tables": "FROM sqlite_master",
+        "meta": "SELECT k, v FROM meta",
+        "columns": "PRAGMA table_info(archived)",
+        "progress": "SELECT page FROM pages_done",
+        "read_only": "SELECT page FROM pages_done",
+    }[stage]
+    locked = False
+    probes = []
+
+    class LockedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            nonlocal locked
+            if locked and "table_info" in sql:
+                probes.append(sql)
+            if not locked and query in sql:
+                locked = True
+                super().execute("PRAGMA busy_timeout=0")
+                writer.execute("BEGIN EXCLUSIVE")
+                try:
+                    return super().execute(sql, parameters)
+                finally:
+                    if stage == "read_only":
+                        writer.rollback()
+            return super().execute(sql, parameters)
+
+    connect = sqlite3.connect
+
+    def open_locked(path, **kwargs):
+        if locked:
+            return connect(path, **kwargs)
+        return connect(path, factory=LockedConnection, timeout=0)
+
+    with (
+        contextlib.closing(connect(https_cache)) as writer,
+        patch("sqlite3.connect", side_effect=open_locked),
+    ):
+        get = refresh_cli(
+            https_cache,
+            refresh=False,
+            get=MagicMock(side_effect=_cache_pages),
+            status=0 if stage == "read_only" else 1,
+        )
+    assert locked
+    assert probes == []
+    if stage == "read_only":
+        assert sorted(c.kwargs["params"]["page"] for c in get.call_args_list[1:]) == [
+            0,
+            1,
+            2,
+        ]
+        assert _cache_state(https_cache)[1]["completed"] == "1"
+    else:
+        assert str(https_cache) in caplog.text
+        assert "database is locked" in caplog.text
+        assert "Retry with the same cache after the lock is released" in caplog.text
+        assert "--cache" not in caplog.text
+        assert "--refresh" not in caplog.text
+
+
+def test_stale_cache_with_extra_table(https_cache, refresh_cli, caplog):
+    with contextlib.closing(sqlite3.connect(https_cache)) as conn:
+        conn.execute("CREATE TABLE items(id)")
+        write_meta(conn, {"completed": "1", "built_at": "2000-01-01T00:00:00+00:00"})
+    get = refresh_cli(https_cache, refresh=False)
+    get.assert_not_called()
+    assert Path("not_archived.txt").read_bytes() == b""
+    assert "--refresh" in caplog.text and "different --cache" in caplog.text
+    refresh_cli(https_cache, reject="items")
+
+
+def test_refresh_help(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["waygap", "--help"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Only recognized caches can be replaced" in help_text
+    assert "different --cache path" in help_text
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal"])
+def test_refresh_refuses_unknown_file_state(completed_cache, suffix):
+    before = completed_cache.read_bytes()
+    failure = PermissionError("access denied")
+    lstat = os.lstat
+
+    def deny(path, *args, **kwargs):
+        if str(path) == f"{completed_cache}{suffix}":
+            raise failure
+        return lstat(path, *args, **kwargs)
+
+    with (
+        patch("os.lstat", deny),
+        patch("requests.Session") as session,
+        patch("waygap.get_num_pages", return_value=None),
+        patch("waygap.fetch_resumekey_rows", return_value=iter(())),
+        pytest.raises(CacheError) as caught,
+    ):
+        ensure_archived_db(TARGET, str(completed_cache), refresh=True)
+    session.assert_not_called()
+    assert caught.value.__cause__ is failure
+    assert "different --cache" in str(caught.value)
+    assert completed_cache.read_bytes() == before
+
+
+@pytest.mark.parametrize("table", ["meta", "archived"])
+def test_cli_cache_column_mismatch_offers_refresh(
+    tmp_path, monkeypatch, caplog, completed_cache, table
+):
+    with contextlib.closing(sqlite3.connect(completed_cache)) as conn:
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"CREATE TABLE {table}(id)")
+    before = completed_cache.read_bytes()
+    get = MagicMock()
+    assert _run_resumekey_cli(tmp_path, monkeypatch, get) == 1
+    get.assert_not_called()
+    assert str(completed_cache) in caplog.text
+    assert "different --cache" in caplog.text
+    assert "--refresh" in caplog.text
+    assert completed_cache.read_bytes() == before
+
+
+@pytest.mark.parametrize("stage", ["connect", "tables"])
+def test_refresh_read_error_preserves_cache(completed_cache, stage):
+    before = completed_cache.read_bytes()
+    failure = sqlite3.OperationalError("read failed")
+    conn = MagicMock(spec=sqlite3.Connection)
+
+    def read_tables(sql):
+        if sql.lower().startswith("pragma database_list"):
+            return [(0, "main", str(completed_cache))]
+        assert "sqlite_master" in sql
+        raise failure
+
+    conn.execute.side_effect = read_tables
+    with (
+        patch(
+            "sqlite3.connect",
+            return_value=conn,
+            side_effect=failure if stage == "connect" else None,
+        ),
+        patch("requests.Session") as session,
+        pytest.raises(CacheError) as caught,
+    ):
+        ensure_archived_db(TARGET, str(completed_cache), refresh=True)
+    if stage == "tables":
+        conn.close.assert_called_once()
+    session.assert_not_called()
+    assert caught.value.__cause__ is failure
+    assert "different --cache" in str(caught.value)
+    assert completed_cache.read_bytes() == before
 
 
 @pytest.mark.parametrize("interrupt_after", [1, 2])
