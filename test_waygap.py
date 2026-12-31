@@ -5510,6 +5510,67 @@ def test_cache_marked_incomplete_clears_build_time(tmp_path):
         conn.close()
 
 
+def test_cache_initialization_rechecks_the_target_before_writing(tmp_path):
+    cache = str(tmp_path / "cache.db")
+    other = "https://other.example/*"
+
+    def claim_after_read(conn):
+        meta = read_meta(conn)
+        if not meta:
+            with contextlib.closing(sqlite3.connect(cache, timeout=0)) as writer:
+                write_meta(writer, expected_meta(other, {}, None))
+                insert_urls(writer, ["other-key"])
+                waygap.set_completed(writer)
+        return meta
+
+    with (
+        patch.object(waygap, "read_meta", side_effect=claim_after_read),
+        patch.object(waygap, "get_num_pages", side_effect=AssertionError("fetch")),
+        pytest.raises(CacheError, match="target_url"),
+    ):
+        ensure_archived_db(TARGET, cache)
+
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        assert read_meta(conn)["target_url"] == other
+        assert waygap.is_completed(conn)
+        assert conn.execute("SELECT key FROM archived").fetchall() == [("other-key",)]
+
+
+def test_cache_initialization_holds_write_lock_only_until_settings_are_saved(tmp_path):
+    cache = str(tmp_path / "cache.db")
+
+    def assert_write_locked():
+        with (
+            contextlib.closing(sqlite3.connect(cache, timeout=0)) as other,
+            pytest.raises(sqlite3.OperationalError, match="locked"),
+        ):
+            other.execute("BEGIN IMMEDIATE")
+
+    def read_settings(conn):
+        if mock_read.call_count == 2:
+            assert_write_locked()
+        return read_meta(conn)
+
+    def save_settings(conn, values):
+        assert mock_read.call_count >= 2
+        assert_write_locked()
+        write_meta(conn, values)
+
+    def fetch(*args):
+        with contextlib.closing(sqlite3.connect(cache, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            assert read_meta(other)["target_url"] == TARGET
+        raise KeyboardInterrupt
+
+    with (
+        patch.object(waygap, "read_meta", side_effect=read_settings) as mock_read,
+        patch.object(waygap, "write_meta", side_effect=save_settings),
+        patch.object(waygap, "get_num_pages", side_effect=fetch),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        ensure_archived_db(TARGET, cache)
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_cache_initialization_marks_incomplete_once(tmp_path, existing):
     cache = str(tmp_path / "cache.db")

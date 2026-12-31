@@ -1480,6 +1480,13 @@ def ensure_archived_db(
     conn = open_db(cache_file)
     try:
         cache = _CacheValidation(conn, target_url, key_opts, page_size)
+        if not cache.meta and cache.columns_ok:
+            # Another fetch may have claimed this empty cache since the first read.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cache = _CacheValidation(conn, target_url, key_opts, page_size)
+                if not cache.meta and cache.columns_ok:
+                    write_meta(conn, {**cache.expected, "completed": "0"})
         meta = cache.meta
         expected = cache.expected
         if cache.reusable:
@@ -1540,9 +1547,6 @@ def ensure_archived_db(
                 "Re-run with the same settings as before to reuse it. "
                 "Use --refresh to replace it, or --cache to choose another file."
             )
-
-        if not cache.params_match:
-            write_meta(conn, {**expected, "completed": "0"})
 
         # A stopped resumeKey fetch continues from its saved key without
         # asking showNumPages: if pagination had become available, its full
@@ -1766,14 +1770,15 @@ def check_output_writable(output_file: str) -> None:
             # A dangling symlink: the scan would create the link's target.
             _probe_new_output(os.path.realpath(output_file))
             return
-        parent = Path(output_file).absolute().parent
-        if parent.is_dir():
-            _probe_new_output(output_file)
-            return
+        # Windows can accept a trailing separator when probing a new file.
         if output_file.endswith(tuple(filter(None, (os.sep, os.altsep)))):
             raise IsADirectoryError(
                 errno.EISDIR, os.strerror(errno.EISDIR), output_file
             )
+        parent = Path(output_file).absolute().parent
+        if parent.is_dir():
+            _probe_new_output(output_file)
+            return
         ancestor = parent
         while not ancestor.exists() and ancestor != ancestor.parent:
             ancestor = ancestor.parent
