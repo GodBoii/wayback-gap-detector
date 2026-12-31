@@ -37,6 +37,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import combinations, product
 from pathlib import Path
 from typing import Any, TextIO, cast
+from urllib.parse import quote
 
 import requests
 from surt import surt
@@ -218,6 +219,10 @@ class CacheError(WaybackGapDetectorError):
     # The last key known to be saved in the cache to resume a stopped
     # resumeKey fetch from.
     resume_key: str | None = None
+
+
+class _CacheLocked(CacheError):
+    pass
 
 
 class _FetchCancelled(Exception):
@@ -433,13 +438,30 @@ def _input_context(line_no: int) -> str:
 # ========================================
 # SQLite cache layer
 # ========================================
+_CACHE_REBUILD_HINT = (
+    "Use --refresh to rebuild a recognized cache, or choose a different --cache path."
+)
+
+
+def _cache_locked(error: sqlite3.Error) -> bool:
+    # Extended SQLite result codes keep the primary code in the low byte.
+    return getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
 def _cache_error(
     path: str, error: sqlite3.Error, resume_key: str | None = None
 ) -> CacheError:
-    cache_error = CacheError(
-        f"Cache database error for {path}: {error}. "
-        "If the cache is corrupt, use --refresh to rebuild it."
-    )
+    message = f"Cache database error for {path}: {error}."
+    if _cache_locked(error):
+        cache_error = _CacheLocked(message)
+    else:
+        cache_error = CacheError(
+            f"{message} If you suspect corruption, use --refresh for a recognized cache "
+            "or choose a different --cache path."
+        )
     cache_error.resume_key = resume_key
     return cache_error
 
@@ -450,11 +472,17 @@ def _unrecognized_cache(path: str, reason: str) -> CacheError:
     )
 
 
-def _cache_read_error(path: str, error: Exception) -> CacheError:
+def _cache_read_error(
+    path: str, error: Exception, *, refresh: bool = False
+) -> CacheError:
+    if not refresh and isinstance(error, sqlite3.Error) and _cache_locked(error):
+        return _cache_error(path, error)
     return _unrecognized_cache(path, f"cannot read cache ({error})")
 
 
-def _check_cache_tables(conn: sqlite3.Connection, path: str) -> None:
+def _check_cache_tables(
+    conn: sqlite3.Connection, path: str, *, refresh: bool = False
+) -> None:
     try:
         tables = {
             row[0]
@@ -463,37 +491,20 @@ def _check_cache_tables(conn: sqlite3.Connection, path: str) -> None:
             )
         }
     except sqlite3.Error as error:
-        raise _cache_read_error(path, error) from error
-    missing = {"meta", "archived", "pages_done"} - tables
+        raise _cache_read_error(path, error, refresh=refresh) from error
+    required = {"meta", "archived", "pages_done"}
+    missing = required - tables
     if missing:
         raise _unrecognized_cache(
             path, f"missing required tables ({', '.join(sorted(missing))})"
         )
 
-
-def _check_cache_columns(
-    conn: sqlite3.Connection, path: str, cause: sqlite3.Error | None = None
-) -> None:
-    def columns(table: str) -> set[str]:
-        try:
-            # SQLite folds only ASCII letters in identifiers.
-            return {
-                row[1].lower()
-                for row in conn.execute(f"PRAGMA table_info({table})")
-                if row[1].isascii()
-            }
-        except sqlite3.Error as error:
-            raise _cache_read_error(path, error) from error
-
-    if not {"k", "v"} <= columns("meta"):
-        missing = "meta (k, v)"
-    elif "page" not in columns("pages_done"):
-        missing = "pages_done (page)"
-    elif not {"key", "url"} & columns("archived"):
-        missing = "archived (key or url)"
-    else:
-        return
-    raise _unrecognized_cache(path, f"missing required columns in {missing}") from cause
+    if refresh:
+        extra = {name for name in tables - required if not name.startswith("sqlite_")}
+        if extra:
+            raise _unrecognized_cache(
+                path, f"unexpected tables ({', '.join(sorted(extra))})"
+            )
 
 
 def _lstat_if_present(path: str) -> os.stat_result | None:
@@ -518,7 +529,7 @@ def _check_refresh_path(path: str) -> bool:
         target = Path(path).resolve(strict=info is not None)
         replacement = os.path.abspath(path) if sys.platform == "win32" else path
         for base in {str(target), replacement}:
-            for suffix in ("-wal", "-journal"):
+            for suffix in ("-wal", "-shm", "-journal"):
                 sidecar = f"{base}{suffix}"
                 if _lstat_if_present(sidecar) is not None:
                     raise _unrecognized_cache(path, f"{sidecar} exists")
@@ -526,16 +537,25 @@ def _check_refresh_path(path: str) -> bool:
         if info is None:
             return False
         if info.st_size == 0:
-            return True
+            raise _unrecognized_cache(path, "empty file")
 
+        # SQLite rejects server names and the extended path prefix as URI authorities.
+        drive = target.drive.removeprefix("\\\\?\\").removeprefix("\\\\.\\")
+        extended_local = target.drive.startswith("\\\\?\\") and drive.endswith(":")
+        if extended_local or drive.upper().startswith(("\\\\", "UNC\\")):
+            uri = "file://" + quote(target.as_posix(), safe="/:")
+        else:
+            uri = target.as_uri()
         # immutable avoids creating WAL sidecars during a read-only inspection.
-        uri = f"{target.as_uri()}?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True)) as conn:
-            _check_cache_tables(conn, path)
-            _check_cache_columns(conn, path)
+        with closing(sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True)) as conn:
+            databases = conn.execute("PRAGMA database_list")
+            filename = next((row[2] for row in databases if row[1] == "main"), None)
+            if not filename or not os.path.samefile(path, filename):
+                raise _unrecognized_cache(path, "cannot verify the inspection target")
+            _check_cache_tables(conn, path, refresh=True)
         return True
     except (OSError, sqlite3.Error) as error:
-        raise _cache_read_error(path, error) from error
+        raise _cache_read_error(path, error, refresh=True) from error
 
 
 def open_db(path: str) -> sqlite3.Connection:
@@ -594,10 +614,7 @@ def open_db(path: str) -> sqlite3.Connection:
 
 def archived_columns(conn: sqlite3.Connection) -> set[str]:
     """Column names of the archived table (empty set when it does not exist)."""
-    try:
-        return {r[1] for r in conn.execute("PRAGMA table_info(archived);")}
-    except sqlite3.Error:
-        return set()
+    return {r[1] for r in conn.execute("PRAGMA table_info(archived);")}
 
 
 def expected_meta(
@@ -1557,11 +1574,7 @@ def ensure_archived_db(
 
     conn = open_db(cache_file)
     try:
-        try:
-            cache = _CacheValidation(conn, target_url, key_opts, page_size)
-        except sqlite3.Error as error:
-            _check_cache_columns(conn, cache_file, error)
-            raise
+        cache = _CacheValidation(conn, target_url, key_opts, page_size)
         if not cache.meta and cache.columns_ok:
             # Another fetch may have claimed this empty cache since the first read.
             with conn:
@@ -1584,7 +1597,7 @@ def ensure_archived_db(
                 else "unknown"
             )
             refresh_hint = (
-                " Use --refresh to fetch newer archives."
+                " To fetch newer archives, use --refresh or choose a different --cache path."
                 if built_at is None or datetime.now(UTC) - built_at >= CACHE_AGE_WARNING
                 else ""
             )
@@ -1604,14 +1617,13 @@ def ensure_archived_db(
             set_completed(conn, False)
 
         if not cache.params_match and (meta or not cache.columns_ok):
-            _check_cache_columns(conn, cache_file)
             format_matches = cache.columns_ok and all(
                 meta.get(k) == expected[k] for k in ("schema_v", "filter", "fl")
             )
             if not format_matches:
                 raise CacheError(
                     f"Cache {cache_file} has a different format that this version cannot use. "
-                    "Use --refresh to rebuild it, or --cache to choose another file."
+                    f"{_CACHE_REBUILD_HINT}"
                 )
             differences = []
             for key, requested in expected.items():
@@ -1628,7 +1640,7 @@ def ensure_archived_db(
             raise CacheError(
                 f"Cache {cache_file} has different settings. {details}. "
                 "Re-run with the same settings as before to reuse it. "
-                "Use --refresh to replace it, or --cache to choose another file."
+                f"{_CACHE_REBUILD_HINT}"
             )
 
         # A stopped resumeKey fetch continues from its saved key without
@@ -1711,7 +1723,11 @@ def ensure_archived_db(
         except sqlite3.Error as error:
             # Missing columns report SQLITE_ERROR. Don't probe a locked database.
             if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR:
-                _check_cache_columns(conn, cache_file, error)
+                columns = conn.execute("PRAGMA table_info(pages_done)")
+                if not any(row[1].lower() == "page" for row in columns):
+                    raise CacheError(
+                        f"Cache {cache_file} is missing pages_done.page. {_CACHE_REBUILD_HINT}"
+                    ) from error
             done = set()
         first_missing = 0
         while first_missing in done:
@@ -2358,7 +2374,7 @@ examples:
             limit=args.limit,
             page_size=args.page_size,
             workers=args.workers,
-            refresh=args.refresh,
+            refresh=args.refresh and not args.no_cache,
             fetch_mode=args.fetch_mode,
         )
 
@@ -2424,18 +2440,24 @@ examples:
     except (InputFileError, OutputFileError) as e:
         logger.error(f"{e}")
         return 1
-    except sqlite3.Error as e:
-        logger.error(f"{_cache_error(cache_file, e)}")
-        return 1
-    except CacheError as e:
-        logger.error(f"{e}")
-        if e.resume_key and temp_db is None:
+    except (sqlite3.Error, CacheError) as e:
+        error = _cache_error(cache_file, e) if isinstance(e, sqlite3.Error) else e
+        if isinstance(error, _CacheLocked):
+            hint = (
+                "Re-run the same command to start from the beginning."
+                if temp_db is not None
+                else "Retry with the same cache after the lock is released."
+            )
+            logger.error(f"{error} {hint}")
+        else:
+            logger.error(f"{error}")
+        if error.resume_key and temp_db is None:
             next_step = (
                 "remove --refresh and re-run the command"
                 if args.refresh
                 else "re-run the same command"
             )
-            logger.error(f"Otherwise, {next_step} to resume.")
+            logger.error(f"To resume, {next_step}.")
         return 1
     except _OutputInterrupted as error:
         logger.error("%s", error)
