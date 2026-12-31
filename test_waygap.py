@@ -5539,12 +5539,21 @@ def test_cache_initialization_rechecks_the_target_before_writing(tmp_path):
 def test_cache_initialization_holds_write_lock_only_until_settings_are_saved(tmp_path):
     cache = str(tmp_path / "cache.db")
 
-    def save_settings(conn, values):
+    def assert_write_locked():
         with (
             contextlib.closing(sqlite3.connect(cache, timeout=0)) as other,
             pytest.raises(sqlite3.OperationalError, match="locked"),
         ):
             other.execute("BEGIN IMMEDIATE")
+
+    def read_settings(conn):
+        if mock_read.call_count == 2:
+            assert_write_locked()
+        return read_meta(conn)
+
+    def save_settings(conn, values):
+        assert mock_read.call_count >= 2
+        assert_write_locked()
         write_meta(conn, values)
 
     def fetch(*args):
@@ -5554,6 +5563,7 @@ def test_cache_initialization_holds_write_lock_only_until_settings_are_saved(tmp
         raise KeyboardInterrupt
 
     with (
+        patch.object(waygap, "read_meta", side_effect=read_settings) as mock_read,
         patch.object(waygap, "write_meta", side_effect=save_settings),
         patch.object(waygap, "get_num_pages", side_effect=fetch),
         pytest.raises(KeyboardInterrupt),
