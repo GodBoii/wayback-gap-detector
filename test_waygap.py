@@ -8325,12 +8325,13 @@ def test_cdx_path_prefix_is_not_a_directory_boundary(tmp_path, caplog, target):
     assert outside in caplog.text and "about/apps/" not in caplog.text
 
 
+@pytest.mark.parametrize("query", ["X=Y", "B=1&a=2"])
 def test_strict_scope_reuses_clearly_matching_keys_and_skips_hits(
-    tmp_path, caplog, monkeypatch
+    tmp_path, caplog, monkeypatch, query
 ):
     opts = build_key_opts(False, False, False)
     target = "https://example.com:8080/blog/*"
-    inside = "HTTP://WWW2.Example.com:8080/BLOGGER/POST?X=Y"
+    inside = f"HTTP://WWW2.Example.com:8080/BLOGGER/POST?{query}"
     archived = "http://elsewhere.example/archived"
     outside = "https://example.com/Blog/other"
     cache = str(tmp_path / "scope.db")
@@ -8389,6 +8390,40 @@ def test_strict_scope_falls_back_for_ambiguous_keys(
         0,
     )
     assert ("1 input URL outside TARGET_URL" in caplog.text) is outside
+
+
+@pytest.mark.parametrize("ignore_protocol", [True, False])
+@pytest.mark.parametrize("ignore_www", [True, False])
+@pytest.mark.parametrize("ignore_case", [True, False])
+def test_exact_scope_distinguishes_encoded_path_question_from_sorted_query(
+    tmp_path, caplog, ignore_protocol, ignore_www, ignore_case
+):
+    target = "https://example.com/blog%3Fb=1&a=2"
+    outside = "https://example.com/blog?B=1&a=2"
+    opts = build_key_opts(ignore_protocol, ignore_www, ignore_case)
+    cache = str(tmp_path / "scope.db")
+    with contextlib.closing(open_db(cache)) as conn:
+        write_meta(conn, {**expected_meta(target, opts, None), "mode": "pagination"})
+        waygap.set_completed(conn)
+    source = tmp_path / "urls.txt"
+    source.write_text(f"{target}\n{outside}\n", encoding="utf-8")
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        2,
+        2,
+        0,
+    )
+    assert "1 input URL outside TARGET_URL" in caplog.text
+    assert outside in caplog.text
+
+    with contextlib.closing(open_db(cache)) as conn:
+        insert_urls(conn, [normalize_key(outside, opts)])
+    caplog.clear()
+    assert scan_input_against_db(str(source), cache, opts, target_url=target) == (
+        2,
+        1,
+        1,
+    )
+    assert "outside TARGET_URL" not in caplog.text
 
 
 def test_scope_warning_skips_unknown_wildcard_pattern(tmp_path, caplog):

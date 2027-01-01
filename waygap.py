@@ -488,12 +488,17 @@ def _outside_target(
         if key_opts.get("host_massage") is False and ",www" in key:
             host, separator, path = key.partition(")")
             key = _SURT_WWW_LABEL.sub("", host) + separator + path
+        may_reorder = False
         if key_opts.get("path_lowercase") is False:
-            key = key.lower()
-        if scope(key):
+            folded = key.lower()
+            may_reorder = folded != key and "&" in key
+            key = folded
+        # SURT flattens an escaped path '?' and a query delimiter alike. If
+        # folding case could reorder query fields, trust a projected match
+        # only when the scope already matches before that delimiter.
+        if scope(key) and (not may_reorder or scope(key.partition("?")[0])):
             return False
-    # A quick mismatch is not proof: e.g. SURT sorts query parameters after
-    # folding case, which can change their order in a lenient key.
+    # Recheck ambiguous matches as well as mismatches with CDX's lenient key.
     lenient = _try_normalize_key(url, None, "while checking target scope")
     return lenient is not None and not scope(lenient)
 
