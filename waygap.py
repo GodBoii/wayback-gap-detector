@@ -432,15 +432,14 @@ def _target_scope(target_url: str | None) -> Callable[[str], bool] | None:
     """Approximate the documented CDX scope using its lenient surt keys.
 
     Do not guess the scope of other wildcard forms, or conflate strict local
-    matching settings with the server's query range. Prefix queries preserve
-    the trailing slash, but our matching keys treat the directory URL with
-    and without that slash as equivalent.
+    matching settings with the server's query range. CDX path prefixes are
+    not limited to directory boundaries (e.g. /app/* also includes /apps/).
     """
     if not target_url:
         return None
     target = target_url.strip()
     domain = target.startswith("*.")
-    prefix = target.endswith("/*")
+    prefix = target.endswith("/*") if domain else target.endswith("*")
     if domain:
         target = target[2:]
     if prefix:
@@ -463,9 +462,40 @@ def _target_scope(target_url: str | None) -> Callable[[str], bool] | None:
     if prefix:
         if "?" in path:
             return None
-        base = target_key.rstrip("/")
-        return lambda key: key == base or key.startswith((base + "/", base + "?"))
+        return lambda key: key.startswith(target_key)
     return lambda key: key == target_key
+
+
+# A comma in a nonstandard host can look like a reversed label separator in
+# its SURT key. Only project simple HTTP(S) authorities; normalize the rest.
+_SIMPLE_WEB_AUTHORITY = re.compile(
+    r"https?://[a-z0-9.-]+(?::[0-9]+)?(?:[/?#]|$)", re.I | re.ASCII
+)
+_SURT_WWW_LABEL = re.compile(r",www[0-9]*(?=(?::[0-9]+)?$)")
+
+
+def _outside_target(
+    url: str,
+    key: str,
+    scope: Callable[[str], bool],
+    key_opts: dict[str, Any] | None,
+) -> bool:
+    if not key_opts:
+        return not scope(key)
+    if _SIMPLE_WEB_AUTHORITY.match(url):
+        if key_opts.get("with_scheme"):
+            key = key.partition("://(")[2]
+        if key_opts.get("host_massage") is False and ",www" in key:
+            host, separator, path = key.partition(")")
+            key = _SURT_WWW_LABEL.sub("", host) + separator + path
+        if key_opts.get("path_lowercase") is False:
+            key = key.lower()
+        if scope(key):
+            return False
+    # A quick mismatch is not proof: e.g. SURT sorts query parameters after
+    # folding case, which can change their order in a lenient key.
+    lenient = _try_normalize_key(url, None, "while checking target scope")
+    return lenient is not None and not scope(lenient)
 
 
 _CDX_ROW_CONTEXT = "in a CDX row, skipping it"
@@ -2108,7 +2138,7 @@ def scan_input_against_db(
             batch: list[tuple[str, str | None]] = []
 
             def _flush() -> None:
-                nonlocal not_count, arch_count
+                nonlocal not_count, arch_count, outside_count
                 if not batch:
                     return
                 key_list = [k for _, k in batch if k is not None]
@@ -2120,6 +2150,17 @@ def scan_input_against_db(
                             arch_f.write(original + "\n")
                     else:
                         not_count += 1
+                        if (
+                            scope is not None
+                            and key is not None
+                            and _outside_target(original, key, scope, key_opts)
+                        ):
+                            outside_count += 1
+                            if len(outside_examples) < 3:
+                                example = original[:200] + (
+                                    "…" if len(original) > 200 else ""
+                                )
+                                outside_examples.append(repr(example))
                         if out_f is not None:
                             out_f.write(original + "\n")
                 batch.clear()
@@ -2139,21 +2180,6 @@ def scan_input_against_db(
                         key = _try_normalize_key(
                             original_url, key_opts, _input_context(line_no)
                         )
-                        if scope is not None and key is not None:
-                            # A separate lenient key is only needed in strict mode.
-                            try:
-                                scope_key = (
-                                    normalize_key(original_url) if key_opts else key
-                                )
-                            except ValueError:
-                                scope_key = None
-                            if scope_key is not None and not scope(scope_key):
-                                outside_count += 1
-                                if len(outside_examples) < 3:
-                                    example = original_url[:200] + (
-                                        "…" if len(original_url) > 200 else ""
-                                    )
-                                    outside_examples.append(repr(example))
                         batch.append((original_url, key))
                         if len(batch) >= batch_size:
                             _flush()
